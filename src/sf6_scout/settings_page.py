@@ -1,0 +1,292 @@
+"""SETTINGS tab of the Boot Camp window (PySide6).
+
+Edits the GUI-exposed behavior settings. This page only *collects* changed values and
+emits ``settingsApplied`` — persistence (.env write-back), validation, and live-apply
+happen in ``ScoutApp`` via :mod:`settings_store`, so the page stays dumb. Each field
+carries a badge: green **live** applies immediately, gold **next start** is read once
+when the capture loop starts.
+"""
+
+from __future__ import annotations
+
+import json
+
+from PySide6.QtCore import Qt, Signal, Slot
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import (
+    QComboBox,
+    QDoubleSpinBox,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .config import Settings
+from .settings_store import APPLY_LIVE, FIELDS
+from .theme import AngledHeader
+
+
+def _badge(field_name: str) -> QLabel:
+    live = FIELDS[field_name].apply == APPLY_LIVE
+    b = QLabel("live" if live else "next start")
+    b.setProperty("badge", "live" if live else "restart")
+    return b
+
+
+def physical_screen_size() -> tuple[int, int]:
+    """The primary screen's PHYSICAL resolution (Qt reports logical at >100% DPI)."""
+    screen = QGuiApplication.primaryScreen()
+    if screen is None:
+        return 0, 0
+    geo, ratio = screen.geometry(), screen.devicePixelRatio()
+    return round(geo.width() * ratio), round(geo.height() * ratio)
+
+
+class SettingsPage(QWidget):
+    settingsApplied = Signal(dict)   # {field_name: new_value}, changed fields only
+    calibrateRequested = Signal()
+    detectCfnRequested = Signal()
+
+    def __init__(self, settings: Settings, parent=None):
+        super().__init__(parent)
+        self.settings = settings
+        self._baseline: dict = {}
+
+        # -- account (Capcom ID login) --------------------------------------
+        self._email = QLineEdit()
+        self._email.setPlaceholderText("Capcom ID email")
+        self._pwd = QLineEdit()
+        self._pwd.setPlaceholderText("Capcom ID password")
+        self._pwd.setEchoMode(QLineEdit.Password)
+        self._pwd_show = QPushButton("Show")
+        self._pwd_show.setCheckable(True)
+        self._pwd_show.setToolTip("Show/hide the password")
+        self._pwd_show.toggled.connect(
+            lambda on: self._pwd.setEchoMode(QLineEdit.Normal if on else QLineEdit.Password))
+
+        # -- player ----------------------------------------------------------
+        self._fighter = QLineEdit()
+        self._fighter.setPlaceholderText("your in-game Fighter ID (tells sides apart)")
+        self._cfn = QLineEdit()
+        self._cfn.setPlaceholderText("your profile short id (for the poller)")
+        self._btn_detect = QPushButton("Detect")
+        self._btn_detect.setToolTip("Read your CFN id from the logged-in session")
+        self._btn_detect.clicked.connect(self.detectCfnRequested)
+        self._mode = QComboBox()
+        self._mode.addItems(["rank", "casual", "hub"])
+        self._side = QComboBox()
+        self._side.addItems(["auto", "left", "right"])
+
+        # -- capture ---------------------------------------------------------
+        self._backend = QComboBox()
+        self._backend.addItems(["dxcam", "mss"])
+        self._fps = QSpinBox()
+        self._fps.setRange(1, 60)
+        self._cal_status = QLabel()
+        self._cal_status.setProperty("muted", True)
+        self._cal_status.setWordWrap(True)
+        self._btn_cal = QPushButton("Recalibrate…")
+        self._btn_cal.clicked.connect(self.calibrateRequested)
+
+        # -- advanced --------------------------------------------------------
+        self._engine = QComboBox()
+        self._engine.addItems(["paddle", "easyocr", "tesseract"])
+        self._lang = QLineEdit()
+        self._min_conf = QDoubleSpinBox()
+        self._min_conf.setRange(0.0, 1.0)
+        self._min_conf.setSingleStep(0.05)
+        self._upscale = QDoubleSpinBox()
+        self._upscale.setRange(1.0, 5.0)
+        self._upscale.setSingleStep(0.5)
+        self._anchor_thr = QDoubleSpinBox()
+        self._anchor_thr.setRange(0.0, 1.0)
+        self._anchor_thr.setSingleStep(0.01)
+        self._frames = QSpinBox()
+        self._frames.setRange(1, 30)
+        self._poll_s = QDoubleSpinBox()
+        self._poll_s.setRange(2.0, 120.0)
+        self._poll_s.setSingleStep(1.0)
+        self._game_title = QLineEdit()
+        self._game_title.setToolTip(
+            "Foreground window title substring that auto-compacts the GUI. "
+            "Point it at any window (e.g. a Notepad title) to test without the game."
+        )
+
+        # -- apply row -------------------------------------------------------
+        self._btn_apply = QPushButton("APPLY")
+        self._btn_apply.setProperty("primary", True)
+        self._btn_apply.clicked.connect(self._on_apply)
+        self._result = QLabel()
+        self._result.setProperty("muted", True)
+        self._result.setWordWrap(True)
+
+        self._build_layout()
+        self.refresh_from_settings()
+
+    # ------------------------------------------------------------------ layout
+    def _grid(self, rows: list[tuple[str, QWidget, str]]) -> QGridLayout:
+        g = QGridLayout()
+        g.setColumnStretch(1, 1)
+        for r, (label, widget, field) in enumerate(rows):
+            g.addWidget(QLabel(label), r, 0)
+            g.addWidget(widget, r, 1)
+            g.addWidget(_badge(field), r, 2)
+        return g
+
+    def _build_layout(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 8, 10, 8)
+        root.setSpacing(6)
+
+        root.addWidget(AngledHeader("Account — Capcom ID"))
+        pwd_row = QHBoxLayout()
+        pwd_row.addWidget(self._pwd, 1)
+        pwd_row.addWidget(self._pwd_show)
+        pwd_wrap = QWidget()
+        pwd_wrap.setLayout(pwd_row)
+        root.addLayout(self._grid([
+            ("Email", self._email, "capcom_email"),
+            ("Password", pwd_wrap, "capcom_password"),
+        ]))
+        acct_note = QLabel(
+            "Used to sign in to Buckler's for opponent stats. Stored locally in your "
+            ".env file (plain text) — never sent anywhere but Capcom. Leave blank to "
+            "sign in manually instead. After saving, press <b>Log in</b> on the SCOUT tab.")
+        acct_note.setProperty("muted", True)
+        acct_note.setWordWrap(True)
+        root.addWidget(acct_note)
+
+        root.addWidget(AngledHeader("Player"))
+        cfn_row = QHBoxLayout()
+        cfn_row.addWidget(self._cfn, 1)
+        cfn_row.addWidget(self._btn_detect)
+        cfn_wrap = QWidget()
+        cfn_wrap.setLayout(cfn_row)
+        root.addLayout(self._grid([
+            ("Fighter name", self._fighter, "your_fighter_name"),
+            ("CFN id", cfn_wrap, "your_cfn_id"),
+            ("Play mode", self._mode, "play_mode"),
+            ("Your side (fallback)", self._side, "your_side"),
+        ]))
+
+        root.addWidget(AngledHeader("Capture"))
+        root.addLayout(self._grid([
+            ("Backend", self._backend, "capture_backend"),
+            ("Capture FPS", self._fps, "capture_fps"),
+        ]))
+        cal_row = QHBoxLayout()
+        cal_row.addWidget(self._cal_status, 1)
+        cal_row.addWidget(self._btn_cal, 0, Qt.AlignTop)
+        root.addLayout(cal_row)
+
+        adv = QGroupBox("Advanced")
+        adv.setCheckable(True)
+        adv.setChecked(False)
+        adv_inner = QWidget()
+        adv_inner.setLayout(self._grid([
+            ("OCR engine", self._engine, "ocr_engine"),
+            ("OCR language", self._lang, "ocr_lang"),
+            ("Min OCR confidence", self._min_conf, "ocr_min_confidence"),
+            ("OCR upscale", self._upscale, "ocr_upscale"),
+            ("Anchor threshold", self._anchor_thr, "anchor_match_threshold"),
+            ("Frames per detection", self._frames, "capture_frames_per_detection"),
+            ("Poll interval (s)", self._poll_s, "poll_interval_s"),
+            ("Game window title", self._game_title, "game_window_title"),
+        ]))
+        adv_lay = QVBoxLayout(adv)
+        adv_lay.addWidget(adv_inner)
+        adv_inner.setVisible(False)
+        adv.toggled.connect(adv_inner.setVisible)
+        root.addWidget(adv)
+
+        apply_row = QHBoxLayout()
+        apply_row.addWidget(self._btn_apply)
+        apply_row.addWidget(self._result, 1)
+        root.addLayout(apply_row)
+        root.addStretch(1)
+
+    # ------------------------------------------------------------------ values
+    def values(self) -> dict:
+        return {
+            "capcom_email": self._email.text().strip() or None,
+            "capcom_password": self._pwd.text() or None,  # not stripped: passwords are literal
+            "your_fighter_name": self._fighter.text().strip() or None,
+            "your_cfn_id": self._cfn.text().strip() or None,
+            "play_mode": self._mode.currentText(),
+            "your_side": self._side.currentText(),
+            "capture_backend": self._backend.currentText(),
+            "capture_fps": self._fps.value(),
+            "ocr_engine": self._engine.currentText(),
+            "ocr_lang": self._lang.text().strip(),
+            "ocr_min_confidence": round(self._min_conf.value(), 3),
+            "ocr_upscale": round(self._upscale.value(), 2),
+            "anchor_match_threshold": round(self._anchor_thr.value(), 3),
+            "capture_frames_per_detection": self._frames.value(),
+            "poll_interval_s": round(self._poll_s.value(), 1),
+            "game_window_title": self._game_title.text().strip(),
+        }
+
+    def refresh_from_settings(self) -> None:
+        s = self.settings
+        self._email.setText(s.capcom_email or "")
+        self._pwd.setText(s.capcom_password.get_secret_value() if s.capcom_password else "")
+        self._fighter.setText(s.your_fighter_name or "")
+        self._cfn.setText(s.your_cfn_id or "")
+        self._mode.setCurrentText(s.play_mode)
+        self._side.setCurrentText(s.your_side)
+        self._backend.setCurrentText(s.capture_backend)
+        self._fps.setValue(s.capture_fps)
+        self._engine.setCurrentText(s.ocr_engine)
+        self._lang.setText(s.ocr_lang)
+        self._min_conf.setValue(s.ocr_min_confidence)
+        self._upscale.setValue(s.ocr_upscale)
+        self._anchor_thr.setValue(s.anchor_match_threshold)
+        self._frames.setValue(s.capture_frames_per_detection)
+        self._poll_s.setValue(s.poll_interval_s)
+        self._game_title.setText(s.game_window_title)
+        self._baseline = self.values()
+        self.refresh_calibration_status()
+
+    def refresh_calibration_status(self) -> None:
+        w, h = physical_screen_size()
+        path = self.settings.find_calibration(f"{w}x{h}")
+        anchor = False
+        if path is not None:
+            try:
+                anchor = bool(json.loads(path.read_text(encoding="utf-8")).get("anchor"))
+            except (OSError, ValueError):
+                anchor = False
+        reading = "per-resolution calibration ✓" if path else "auto-scaled (16:9 reference)"
+        anchor_txt = "✓" if anchor else "MISSING — recalibrate to enable the auto-trigger"
+        self._cal_status.setText(
+            f"Screen {w}x{h} · Reading areas: {reading} · Trigger anchor: {anchor_txt}")
+
+    # ------------------------------------------------------------------ apply
+    def collect_changes(self) -> dict:
+        vals = self.values()
+        return {k: v for k, v in vals.items() if v != self._baseline.get(k)}
+
+    def _on_apply(self) -> None:
+        changes = self.collect_changes()
+        if not changes:
+            self._result.setText("no changes")
+            return
+        self.settingsApplied.emit(changes)
+
+    def mark_applied(self) -> None:
+        self._baseline = self.values()
+        self.refresh_calibration_status()
+
+    @Slot(str)
+    def set_cfn_id(self, sid: str) -> None:
+        self._cfn.setText(sid)
+
+    @Slot(str)
+    def show_result(self, text: str) -> None:
+        self._result.setText(text)
