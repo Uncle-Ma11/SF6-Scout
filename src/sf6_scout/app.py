@@ -1,0 +1,741 @@
+"""Orchestration: the state machine + worker threads, wired through Qt signals/slots.
+
+Threads (plan §12):
+  - Qt main thread            — control window + overlay (GUI only)
+  - browser thread            — Playwright (owned by BrowserSession)
+  - capture/OCR worker thread — detect loading screen, OCR regions -> opponentDetected
+  - poller worker thread      — ~10s battle-log poll -> pollOpponent
+  - controller thread         — the data-flow brain (resolve/fetch/reconcile)
+
+Workers only *emit* signals; the controller reacts on its own thread (so blocking
+network calls never touch the GUI). Updates flow back to the overlay/control window as
+queued signals.
+
+State machine (plan §5):
+  IDLE -> CAPTURED/OCR -> RESOLVING -> FETCHING -> DISPLAYING -> (new screen) IDLE
+  POLLER (always-on) confirms or corrects the displayed opponent; covers OCR misses.
+"""
+
+from __future__ import annotations
+
+import sys
+import threading
+import time
+
+from PySide6.QtCore import (
+    Q_ARG,
+    QAbstractNativeEventFilter,
+    QMetaObject,
+    QObject,
+    Qt,
+    QThread,
+    QTimer,
+    Signal,
+    Slot,
+)
+from PySide6.QtWidgets import QApplication
+
+from . import fetcher, poller, resolver, settings_store
+from .capture import AnchorMatcher, Regions, crop, make_capturer, resolve_regions
+from .compact import CompactBar, ForegroundWatcher, should_collapse
+from .config import Settings
+from .db import CONFIRMED, RESOLVED, Database
+from .log import get_logger
+from .ocr import OcrAggregator, OcrResult, build_engine, pick_opponent, recognize_regions
+from .ratelimit import CircuitOpenError
+from .session import BrowserSession, SessionExpiredError
+
+log = get_logger("app")
+
+# Canned card for the OVERLAY tab's preview button (values in realistic ranges).
+_SAMPLE_CARD = {
+    "name": "Sample Opponent", "rating": 1650, "rating_kind": "MR",
+    "main_character": "Akuma",
+    "battle_stats": {"drive_reversal": 0.6, "drive_parry": 2.4, "drive_impact": 1.1,
+                     "drive_impact_to_drive_impact": 0.2, "throw_count": 1.8,
+                     "received_throw_count": 1.4, "throw_tech": 0.7},
+}
+
+
+# =============================================================================
+# Capture / OCR worker
+# =============================================================================
+class CaptureWorker(QObject):
+    opponentDetected = Signal(object)  # OcrResult
+    screenLeft = Signal()
+    status = Signal(str)
+    finished = Signal()  # loop exited (stop/error) — used for clean restarts
+
+    def __init__(self, settings: Settings):
+        super().__init__()
+        self.settings = settings
+        self._stop = threading.Event()
+        self._running = False
+
+    def request_stop(self) -> None:
+        self._stop.set()
+
+    @Slot()
+    def start_loop(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._stop.clear()
+        try:
+            self._loop()
+        except Exception as e:  # noqa: BLE001 - keep the app alive
+            log.exception("capture loop crashed: %s", e)
+            self.status.emit(f"capture error: {e}")
+        finally:
+            self._running = False
+            self.finished.emit()
+
+    def _first_frame(self, cap, period: float, attempts: int = 30):
+        """Grab the first non-None frame, to learn the capture resolution."""
+        for _ in range(attempts):
+            if self._stop.is_set():
+                return None
+            frame = cap.grab()
+            if frame is not None:
+                return frame
+            time.sleep(period)
+        return None
+
+    def _loop(self) -> None:
+        try:
+            engine = build_engine(
+                self.settings.ocr_engine, self.settings.ocr_lang,
+                self.settings.ocr_fallback_lang_list, self.settings.ocr_min_confidence,
+            )
+        except Exception as e:  # noqa: BLE001 - OCR engine not installed/loadable
+            self.status.emit(f"OCR engine '{self.settings.ocr_engine}' unavailable: {e}")
+            return
+
+        cap = make_capturer(self.settings.capture_backend)
+        period = 1.0 / max(1, self.settings.capture_fps)
+        try:
+            # Learn the actual capture resolution, then resolve the reading-area boxes for it
+            # (exact calibration if present, else scaled from the normalized reference).
+            frame = self._first_frame(cap, period)
+            if frame is None:
+                self.status.emit("no frames from capture — is SF6 in borderless windowed?")
+                return
+            h, w = frame.shape[:2]
+            regions, source = resolve_regions(self.settings, w, h)
+            if regions is None:
+                self.status.emit(f"no reading-area for {w}x{h}: {source} (poller still runs)")
+                return
+            matcher = AnchorMatcher.from_regions(regions, self.settings.calibration_dir)
+            if matcher is None:
+                self.status.emit(
+                    f"reading-area ready ({w}x{h}, {source}) but no trigger anchor — run "
+                    "Calibrate to enable the auto-trigger. Poller still runs."
+                )
+                return
+            self.status.emit(f"scouting ({w}x{h}, {source}) — watching for the loading screen…")
+            detected = False
+            while not self._stop.is_set():
+                frame = cap.grab()
+                if frame is None:
+                    time.sleep(period)
+                    continue
+                if matcher.matches(frame):
+                    if not detected:
+                        detected = True
+                        self._on_screen(cap, frame, regions, matcher, engine)
+                else:
+                    if detected:
+                        detected = False
+                        self.screenLeft.emit()
+                time.sleep(period)
+        finally:
+            cap.close()
+
+    def _on_screen(self, cap, first_frame, regions: Regions, matcher, engine) -> None:
+        """Loading screen detected: OCR both sides across several frames, pick the opponent."""
+        self.status.emit("loading screen — reading opponent…")
+        aggs = {label: OcrAggregator() for label, _ in regions.sides}
+        frame = first_frame
+        for _ in range(self.settings.capture_frames_per_detection):
+            for label, side in regions.sides:
+                aggs[label].add(recognize_regions(
+                    name_crop=crop(frame, side.name),
+                    rating_crop=crop(frame, side.rating),
+                    character_crop=crop(frame, side.character) if side.character else None,
+                    engine=engine,
+                    upscale=self.settings.ocr_upscale,
+                    rating_kind_hint=regions.rating_kind_hint,
+                ))
+            time.sleep(0.12)
+            nxt = cap.grab()
+            if nxt is None or not matcher.matches(nxt):
+                break
+            frame = nxt
+
+        reads = {label: agg.best() for label, agg in aggs.items()}
+        picked = pick_opponent(
+            reads,
+            your_name=self.settings.your_fighter_name,
+            your_side=self.settings.your_side,
+        )
+        if picked is None:
+            self.status.emit("no readable side on the loading screen")
+            return
+        label, best = picked
+        log.info("opponent = %s side: name=%r rating=%s%s conf=%.2f  (read: %s)",
+                 label, best.name, best.rating_kind or "", best.rating, best.confidence,
+                 {k: (v.name, v.rating) for k, v in reads.items()})
+        self.opponentDetected.emit(best)
+
+
+# =============================================================================
+# Poller worker
+# =============================================================================
+class PollerWorker(QObject):
+    pollOpponent = Signal(str)
+    status = Signal(str)
+
+    def __init__(self, session: BrowserSession, settings: Settings, your_id: str | None):
+        super().__init__()
+        self.session = session
+        self.settings = settings
+        self.your_id = your_id
+        self._stop = threading.Event()
+        self._running = False
+
+    def request_stop(self) -> None:
+        self._stop.set()
+
+    @Slot()
+    def start_loop(self) -> None:
+        if self._running:
+            return
+        if not self.your_id:
+            # Resolve our own id once, here on the poller thread (whoami is thread-safe).
+            try:
+                self.your_id = self.session.whoami()
+            except Exception:  # noqa: BLE001
+                self.your_id = None
+        if not self.your_id:
+            self.status.emit("poller disabled — set SF6_YOUR_CFN_ID (your own profile id).")
+            return
+        self.status.emit(f"poller active (you = {self.your_id})")
+        self._running = True
+        self._stop.clear()
+        last_seen: str | None = None
+        try:
+            while not self._stop.is_set():
+                sid = poller.poll_once(self.session, self.your_id, self.settings.play_mode)
+                if sid and sid != last_seen:
+                    last_seen = sid
+                    self.pollOpponent.emit(sid)
+                # interruptible wait
+                self._stop.wait(self.settings.poll_interval_s)
+        except Exception as e:  # noqa: BLE001
+            log.exception("poller crashed: %s", e)
+            self.status.emit(f"poller error: {e}")
+        finally:
+            self._running = False
+
+
+# =============================================================================
+# Controller (data-flow brain)
+# =============================================================================
+class ScoutController(QObject):
+    cardReady = Signal(dict)
+    confirmed = Signal(bool)
+    statusMessage = Signal(str)
+    stateChanged = Signal(str)
+    historyChanged = Signal()
+
+    def __init__(self, session: BrowserSession, db: Database, settings: Settings):
+        super().__init__()
+        self.session = session
+        self.db = db
+        self.settings = settings
+        self._current_short_id: str | None = None
+
+    def _set_state(self, state: str) -> None:
+        self.stateChanged.emit(state)
+
+    # ---- from CaptureWorker ----------------------------------------------
+    @Slot(object)
+    def on_opponent_detected(self, ocr: OcrResult) -> None:
+        self._set_state("OCR")
+        cached = self.db.get_cached(ocr.name, ocr.rating)
+        if cached and cached.get("short_id") and cached.get("stats"):
+            self.statusMessage.emit(f"re-encounter (cached): {ocr.name}")
+            self._display(cached["stats"], cached["short_id"],
+                          confirmed=(cached.get("resolution") or 0) >= CONFIRMED)
+            return
+
+        row_id = self.db.record_ocr(ocr.name, ocr.rating, ocr.rating_kind,
+                                    ocr.character, ocr.confidence)
+        if ocr.is_weak(self.settings.ocr_min_confidence):
+            self.statusMessage.emit(
+                f"weak OCR (conf {ocr.confidence:.2f}) — deferring to poller"
+            )
+            return
+
+        self._set_state("RESOLVING")
+        try:
+            res = resolver.resolve(self.session, ocr, self.settings)
+        except SessionExpiredError:
+            self.statusMessage.emit("session expired — run `sf6-scout auth`")
+            return
+        except CircuitOpenError:
+            self.statusMessage.emit("network paused (circuit breaker tripped)")
+            return
+        if not res.ok:
+            self.statusMessage.emit(
+                f"unresolved: {ocr.name!r} ({res.candidate_count} candidates) — poller will cover it"
+            )
+            return
+        self.db.set_resolved(row_id, res.short_id, RESOLVED)
+        self.statusMessage.emit(f"resolved {ocr.name!r} via {res.method} -> {res.short_id}")
+        self._fetch_and_display(row_id, res.short_id, confirmed=False)
+
+    @Slot()
+    def on_screen_left(self) -> None:
+        self._set_state("IN-MATCH")  # card stays up through the set
+
+    # ---- from PollerWorker -----------------------------------------------
+    @Slot(str)
+    def on_poll_opponent(self, short_id: str) -> None:
+        if not short_id:
+            return
+        if short_id == self._current_short_id:
+            self.confirmed.emit(True)
+            row = self.db.get_by_short_id(short_id)
+            if row:
+                self.db.set_resolved(row["id"], short_id, CONFIRMED)
+                self.historyChanged.emit()
+            self.statusMessage.emit("opponent confirmed by battle-log ✓")
+            return
+
+        # Authoritative: corrects a bad OCR resolve, or covers an OCR miss.
+        self.statusMessage.emit(f"poller authoritative: {short_id} (correcting/driving)")
+        row = self.db.get_by_short_id(short_id)
+        if row and row.get("stats"):
+            self.db.set_resolved(row["id"], short_id, CONFIRMED)
+            self._display(row["stats"], short_id, confirmed=True)
+            self.historyChanged.emit()
+            return
+        row_id = row["id"] if row else self.db.create_for_short_id(short_id)
+        self._fetch_and_display(row_id, short_id, confirmed=True)
+
+    # ---- from ControlWindow (re-show a cached card) ----------------------
+    @Slot(int)
+    def on_reshow(self, row_id: int) -> None:
+        row = self.db.get_row(row_id)
+        if row and row.get("stats"):
+            self._display(row["stats"], row.get("short_id") or "",
+                          confirmed=(row.get("resolution") or 0) >= CONFIRMED)
+
+    # ---- shared ----------------------------------------------------------
+    def _fetch_and_display(self, row_id: int, short_id: str, *, confirmed: bool) -> None:
+        self._set_state("FETCHING")
+        try:
+            card, raw = fetcher.fetch_scouting(self.session, short_id)
+        except SessionExpiredError:
+            self.statusMessage.emit("session expired — run `sf6-scout auth`")
+            return
+        except CircuitOpenError:
+            self.statusMessage.emit("network paused (circuit breaker tripped)")
+            return
+        except Exception as e:  # noqa: BLE001
+            log.exception("fetch failed for %s: %s", short_id, e)
+            self.statusMessage.emit(f"fetch failed: {e}")
+            return
+        stats = card.to_overlay_dict()
+        self.db.set_stats(row_id, stats, raw)
+        self._display(stats, short_id, confirmed=confirmed)
+        self.historyChanged.emit()
+
+    def _display(self, stats: dict, short_id: str, *, confirmed: bool) -> None:
+        self._current_short_id = short_id or None
+        payload = dict(stats)
+        payload["_confirmed"] = confirmed
+        self.cardReady.emit(payload)
+        self._set_state("DISPLAYING")
+
+
+# =============================================================================
+# Global hotkey (Windows) — toggle the overlay without stealing game focus
+# =============================================================================
+class _OverlayHotkey(QAbstractNativeEventFilter):
+    """Registers Ctrl+Alt+O as a system-wide hotkey and calls ``callback`` when it
+    fires — so the player can dismiss/recall the stats card mid-match with the
+    keyboard, never touching the mouse or pulling focus off the game.
+
+    Windows-only; a no-op (and never raises) on other platforms or if the combo is
+    already claimed. The native-event body is guarded so it can never disturb normal
+    message processing.
+    """
+
+    _WM_HOTKEY = 0x0312
+    _ID = 0xB16  # app-unique hotkey id
+
+    def __init__(self, callback) -> None:
+        super().__init__()
+        self._cb = callback
+        self._registered = False
+
+    def register(self) -> bool:
+        if sys.platform != "win32":
+            return False
+        try:
+            import ctypes
+
+            mod_alt, mod_control, mod_norepeat = 0x0001, 0x0002, 0x4000
+            vk_o = 0x4F
+            ok = ctypes.windll.user32.RegisterHotKey(
+                None, self._ID, mod_alt | mod_control | mod_norepeat, vk_o
+            )
+            self._registered = bool(ok)
+        except Exception:  # noqa: BLE001 - hotkey is a convenience, never fatal
+            self._registered = False
+        return self._registered
+
+    def unregister(self) -> None:
+        if not (self._registered and sys.platform == "win32"):
+            return
+        try:
+            import ctypes
+
+            ctypes.windll.user32.UnregisterHotKey(None, self._ID)
+        except Exception:  # noqa: BLE001
+            pass
+        self._registered = False
+
+    def nativeEventFilter(self, event_type, message):  # noqa: N802 - Qt override
+        if self._registered and event_type == b"windows_generic_MSG":
+            try:
+                import ctypes.wintypes
+
+                msg = ctypes.wintypes.MSG.from_address(int(message))
+                if msg.message == self._WM_HOTKEY and msg.wParam == self._ID:
+                    self._cb()
+            except Exception:  # noqa: BLE001 - must never disturb the event loop
+                pass
+        return False, 0
+
+
+# =============================================================================
+# Application wiring
+# =============================================================================
+class ScoutApp:
+    def __init__(self, settings: Settings, db: Database, session: BrowserSession):
+        self.settings = settings
+        self.db = db
+        self.session = session
+
+        from .control import ControlWindow, QtLogBridge, _QtLogHandler
+        from .overlay import OverlayWindow
+
+        self.overlay = OverlayWindow()
+        self.control = ControlWindow(db, settings)
+        # Seed the overlay with the persisted selection + appearance settings.
+        self.overlay.set_stat_selection(self.control.current_stat_selection())
+        self.overlay.set_opacity(settings.overlay_opacity)
+        self.overlay.set_corner(settings.overlay_corner)
+        self.overlay.set_scale(settings.overlay_scale)
+        self.overlay.set_auto_hide_s(settings.overlay_auto_hide_s)
+        # System-wide Ctrl+Alt+O to dismiss/recall the card mid-match (Windows).
+        self._hotkey = _OverlayHotkey(self.overlay.toggle_visible)
+
+        # In-game compact mode: the bar + the game-foreground watcher.
+        self.compact = CompactBar()
+        self.watcher = ForegroundWatcher(settings)
+        self._scouting = False
+        self._pending_capture_restart = False
+        # Debounce for persisting overlay appearance while the slider drags.
+        self._overlay_prefs_timer = QTimer()
+        self._overlay_prefs_timer.setSingleShot(True)
+        self._overlay_prefs_timer.setInterval(800)
+        self._overlay_prefs_timer.timeout.connect(self._persist_overlay_prefs)
+
+        # Route logs to the control window's log view.
+        import logging
+
+        self._log_bridge = QtLogBridge()
+        self.control.attach_log_bridge(self._log_bridge)
+        logging.getLogger().addHandler(_QtLogHandler(self._log_bridge))
+
+        # Controller on its own thread.
+        self.controller = ScoutController(session, db, settings)
+        self._ctrl_thread = QThread()
+        self._ctrl_thread.setObjectName("controller")
+        self.controller.moveToThread(self._ctrl_thread)
+
+        # Capture worker on its own thread.
+        self.capture = CaptureWorker(settings)
+        self._cap_thread = QThread()
+        self._cap_thread.setObjectName("capture")
+        self.capture.moveToThread(self._cap_thread)
+
+        # Poller worker on its own thread (your_id resolved lazily at start).
+        self._your_id = settings.your_cfn_id
+        self.pollerw = PollerWorker(session, settings, self._your_id)
+        self._poll_thread = QThread()
+        self._poll_thread.setObjectName("poller")
+        self.pollerw.moveToThread(self._poll_thread)
+
+        self._wire()
+
+    def _wire(self) -> None:
+        # workers -> controller (auto-queued across threads)
+        self.capture.opponentDetected.connect(self.controller.on_opponent_detected)
+        self.capture.screenLeft.connect(self.controller.on_screen_left)
+        self.pollerw.pollOpponent.connect(self.controller.on_poll_opponent)
+
+        # controller -> GUI  (all receivers are QObjects on the main thread => queued)
+        self.controller.cardReady.connect(self.overlay.show_card)
+        self.controller.confirmed.connect(self.overlay.set_confirmed)
+        self.controller.statusMessage.connect(self.control.set_status)
+        self.controller.stateChanged.connect(self.control.set_status)
+        self.controller.historyChanged.connect(self.control.refresh_history)
+
+        # worker status -> GUI
+        self.capture.status.connect(self.control.set_status)
+        self.pollerw.status.connect(self.control.set_status)
+
+        # control intents
+        self.control.startRequested.connect(self._on_start)
+        self.control.stopRequested.connect(self._on_stop)
+        self.control.authRequested.connect(self._on_auth)
+        self.control.calibrateRequested.connect(self._on_calibrate)
+        self.control.reshowRequested.connect(self.controller.on_reshow)
+        self.control.statSelectionChanged.connect(self.overlay.set_stat_selection)
+
+        # compact mode: controller state mirrors onto the bar; collapse/restore
+        self.controller.stateChanged.connect(self.compact.set_state)
+        self.controller.cardReady.connect(self.compact.set_opponent)
+        self.controller.confirmed.connect(self.compact.set_confirmed)
+        self.capture.finished.connect(self._on_capture_finished)
+        self.watcher.gameForeground.connect(self._on_game_foreground)
+        self.control.compactRequested.connect(self._collapse)
+        self.compact.restoreRequested.connect(self._restore)
+
+        # overlay appearance + preview
+        self.control.overlayOpacityChanged.connect(self._on_overlay_opacity)
+        self.control.overlayCornerChanged.connect(self._on_overlay_corner)
+        self.control.overlayPreviewToggled.connect(self._on_overlay_preview)
+        self.control.overlayScaleChanged.connect(self._on_overlay_scale)
+        self.control.overlayAutoHideChanged.connect(self._on_overlay_auto_hide)
+
+        # settings page: persist/apply + CFN-id detection
+        if self.control.settings_page is not None:
+            self.control.settings_page.settingsApplied.connect(self._on_settings_applied)
+            self.control.settings_page.detectCfnRequested.connect(self._on_detect_cfn)
+
+        self.watcher.start()
+
+        # System-wide overlay-toggle hotkey (best-effort; Windows only).
+        qapp = QApplication.instance()
+        if qapp is not None and self._hotkey.register():
+            qapp.installNativeEventFilter(self._hotkey)
+            log.info("overlay toggle hotkey active: Ctrl+Alt+O")
+
+        self._ctrl_thread.start()
+        self._cap_thread.start()
+        self._poll_thread.start()
+
+    # ---- control intents (main thread) -----------------------------------
+    def _on_start(self) -> None:
+        # Kick off both worker loops via queued invocation onto their threads.
+        # The poller resolves your_id itself (via whoami) at loop start if it's unset.
+        self._scouting = True
+        QMetaObject.invokeMethod(self.capture, "start_loop", Qt.QueuedConnection)
+        QMetaObject.invokeMethod(self.pollerw, "start_loop", Qt.QueuedConnection)
+        self.control.set_status("started")
+
+    def _on_stop(self) -> None:
+        self._scouting = False
+        self._pending_capture_restart = False
+        self.capture.request_stop()
+        self.pollerw.request_stop()
+        self.control.set_status("stopped")
+
+    # ---- compact mode (main thread) ---------------------------------------
+    def _on_game_foreground(self, foreground: bool) -> None:
+        if should_collapse(foreground, self._scouting, self.compact.pinned):
+            self._collapse()
+
+    def _collapse(self) -> None:
+        self.control.showMinimized()
+        self.compact.show()
+
+    def _restore(self) -> None:
+        self.compact.hide()
+        self.control.showNormal()
+        self.control.raise_()
+        self.control.activateWindow()
+
+    # ---- overlay appearance (main thread) ---------------------------------
+    def _on_overlay_opacity(self, opacity: float) -> None:
+        self.settings.overlay_opacity = opacity
+        self.overlay.set_opacity(opacity)
+        self._overlay_prefs_timer.start()  # debounce the .env write while dragging
+
+    def _on_overlay_corner(self, corner: str) -> None:
+        self.settings.overlay_corner = corner
+        self.overlay.set_corner(corner)
+        self._overlay_prefs_timer.start()
+
+    def _on_overlay_scale(self, scale: float) -> None:
+        self.settings.overlay_scale = scale
+        self.overlay.set_scale(scale)
+        self._overlay_prefs_timer.start()
+
+    def _on_overlay_auto_hide(self, seconds: int) -> None:
+        self.settings.overlay_auto_hide_s = int(seconds)
+        self.overlay.set_auto_hide_s(int(seconds))
+        self._overlay_prefs_timer.start()
+
+    def _persist_overlay_prefs(self) -> None:
+        settings_store.save_changes({
+            "overlay_opacity": round(self.settings.overlay_opacity, 2),
+            "overlay_corner": self.settings.overlay_corner,
+            "overlay_scale": round(self.settings.overlay_scale, 2),
+            "overlay_auto_hide_s": int(self.settings.overlay_auto_hide_s),
+        })
+
+    def _on_overlay_preview(self, on: bool) -> None:
+        if on:
+            card = dict(_SAMPLE_CARD)
+            card["_confirmed"] = True
+            self.overlay.show_card(card)
+        else:
+            self.overlay.hide_card()
+
+    # ---- settings apply (main thread) -------------------------------------
+    def _on_settings_applied(self, changes: dict) -> None:
+        page = self.control.settings_page
+        shadowed = settings_store.shadowed_by_environ(changes)
+        fresh, err = settings_store.save_changes(changes)
+        if err:
+            page.show_result(f"rejected: {err.splitlines()[0]}")
+            return
+        _applied, restart = settings_store.apply_live(self.settings, fresh, changes)
+        if "your_cfn_id" in changes:
+            self._your_id = self.settings.your_cfn_id or None
+            self.pollerw.your_id = self._your_id
+        if "overlay_opacity" in changes:
+            self.overlay.set_opacity(self.settings.overlay_opacity)
+        if "overlay_corner" in changes:
+            self.overlay.set_corner(self.settings.overlay_corner)
+        if "overlay_scale" in changes:
+            self.overlay.set_scale(self.settings.overlay_scale)
+        if "overlay_auto_hide_s" in changes:
+            self.overlay.set_auto_hide_s(self.settings.overlay_auto_hide_s)
+        page.mark_applied()
+        msg = f"saved {len(changes)} setting(s)"
+        if shadowed:
+            msg += f" — WARNING: OS env vars override {', '.join(shadowed)}"
+        if restart and self._scouting:
+            msg += " — restarting capture to apply: " + ", ".join(restart)
+            self._restart_capture()
+        elif restart:
+            msg += " (capture-scoped: applies on next Start)"
+        page.show_result(msg)
+        self.control.set_status(msg)
+
+    def _restart_capture(self) -> None:
+        # start_loop's re-entry guard drops calls while the loop is alive, so wait
+        # for `finished` before re-invoking (see _on_capture_finished).
+        self._pending_capture_restart = True
+        self.capture.request_stop()
+
+    def _on_capture_finished(self) -> None:
+        if self._pending_capture_restart and self._scouting:
+            self._pending_capture_restart = False
+            QMetaObject.invokeMethod(self.capture, "start_loop", Qt.QueuedConnection)
+
+    def _on_detect_cfn(self) -> None:
+        page = self.control.settings_page
+
+        def do_detect() -> None:
+            try:
+                sid = self.session.whoami()
+            except Exception:  # noqa: BLE001
+                sid = None
+            if sid:
+                self._your_id = sid
+                self.pollerw.your_id = sid
+                QMetaObject.invokeMethod(page, "set_cfn_id", Qt.QueuedConnection,
+                                         Q_ARG(str, str(sid)))
+                self.controller.statusMessage.emit(f"your CFN id: {sid}")
+            else:
+                self.controller.statusMessage.emit(
+                    "could not detect your CFN id — log in first (Auth)")
+
+        threading.Thread(target=do_detect, name="detect-cfn", daemon=True).start()
+
+    def _on_auth(self) -> None:
+        def do_auth() -> None:
+            try:
+                has_creds = bool(self.settings.capcom_email and self.settings.capcom_password)
+                self.controller.statusMessage.emit(
+                    "logging in with your saved Capcom ID…" if has_creds
+                    else "opening a browser to sign in — complete the Capcom login there…")
+                # With credentials we drive the login form (interactive=False -> credential
+                # login); without them we open the page for a manual sign-in.
+                ok = self.session.ensure_authed(interactive=not has_creds)
+                if ok:
+                    self.controller.statusMessage.emit("logged in ✓")
+                    if not self._your_id:
+                        self._resolve_your_id()
+                elif has_creds:
+                    self.controller.statusMessage.emit(
+                        "login failed — check your Capcom email/password, or finish it in "
+                        "the browser window (a CAPTCHA/2FA may be shown)")
+                else:
+                    self.controller.statusMessage.emit("login not completed")
+            except Exception as e:  # noqa: BLE001
+                self.controller.statusMessage.emit(f"login error: {e}")
+
+        threading.Thread(target=do_auth, name="auth", daemon=True).start()
+
+    def _on_calibrate(self) -> None:
+        from .calibrate import run_calibration_dialog
+
+        profile = run_calibration_dialog(self.settings, parent=self.control)
+        if profile:
+            self.control.set_status(f"calibration saved: {profile}")
+
+    def _resolve_your_id(self) -> None:
+        def do_resolve() -> None:
+            try:
+                sid = self.session.whoami()
+            except Exception:  # noqa: BLE001
+                sid = None
+            if sid:
+                self._your_id = sid
+                self.pollerw.your_id = sid
+                self.controller.statusMessage.emit(f"your CFN id: {sid}")
+            else:
+                self.controller.statusMessage.emit(
+                    "could not auto-detect your CFN id — set SF6_YOUR_CFN_ID for the poller"
+                )
+
+        threading.Thread(target=do_resolve, name="whoami", daemon=True).start()
+
+    # ---- run --------------------------------------------------------------
+    def show(self) -> None:
+        self.control.show()
+
+    def shutdown(self) -> None:
+        self.watcher.stop()
+        qapp = QApplication.instance()
+        if qapp is not None:
+            qapp.removeNativeEventFilter(self._hotkey)
+        self._hotkey.unregister()
+        self.compact.close()
+        self.capture.request_stop()
+        self.pollerw.request_stop()
+        for t in (self._cap_thread, self._poll_thread, self._ctrl_thread):
+            t.quit()
+            t.wait(2000)
+        self.session.stop()
+        self.db.close()
