@@ -1,0 +1,34 @@
+# --- sf6-scout: secrets, session, local data (MUST stay out of git) ---
+.env
+.env.*
+!.env.example
+data/
+calibration/
+**/storageState*.json
+**/user-data-dir/
+# Local capture screenshots — large 4K binaries containing personal + opponent data,
+# not needed by the code/tests. Keep them out of history (regenerate as needed).
+raw_images/
+logs/
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# --- OS / editor ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

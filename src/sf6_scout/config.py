@@ -1,0 +1,182 @@
+"""Configuration — pydantic-settings validated at startup.
+
+Env vars use the ``SF6_`` prefix (see ``.env.example``). Paths default to ``./data``
+and ``./calibration`` relative to the current working directory and are created on
+first access. Region/anchor calibration is stored *per profile* under
+``calibration/`` (gitignored); shipped presets live in the package under
+``presets/`` and are copied out on demand.
+"""
+
+from __future__ import annotations
+
+import functools
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+OcrEngine = Literal["paddle", "easyocr", "tesseract"]
+CaptureBackend = Literal["dxcam", "mss"]
+PlayMode = Literal["rank", "casual", "hub"]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="SF6_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # --- identity / account ------------------------------------------------
+    capcom_email: str | None = None
+    capcom_password: SecretStr | None = None
+
+    @field_validator("capcom_email", "capcom_password", mode="before")
+    @classmethod
+    def _blank_credential_is_none(cls, v: object) -> object:
+        """Treat a blank/whitespace value (e.g. ``SF6_CAPCOM_PASSWORD=`` in .env, or a
+        credential cleared in the GUI) as unset, so "have credentials?" checks are simple
+        truthiness and a blank never becomes a truthy ``SecretStr('')``."""
+        if isinstance(v, str) and v.strip() == "":
+            return None
+        return v
+    your_cfn_id: str | None = Field(
+        default=None, description="Your own profile short_id, for the battle-log poller."
+    )
+    play_mode: PlayMode = "rank"
+    your_fighter_name: str | None = Field(
+        default=None,
+        description="Your in-game Fighter ID (display name). Lets the scout tell which side "
+                    "of the VS screen is the opponent (the side whose name isn't yours).",
+    )
+    your_side: Literal["auto", "left", "right"] = Field(
+        default="auto",
+        description="Which side of the VS screen YOU appear on; the opponent is the other. "
+                    "Fallback used only when your_fighter_name is unset.",
+    )
+
+    # --- paths -------------------------------------------------------------
+    data_dir: Path = Path("data")
+    calibration_dir: Path = Path("calibration")
+
+    # --- OCR ---------------------------------------------------------------
+    ocr_engine: OcrEngine = "paddle"
+    # Primary recognition language. PaddleOCR's PP-OCRv5/v6 "ch" model reads Latin +
+    # Simplified/Traditional Chinese + Japanese in one model, so it covers EN/JP/CH names.
+    ocr_lang: str = "ch"
+    # Comma-separated extra language models tried ONLY when the primary read is weak — for
+    # the long tail of names in other scripts (e.g. "korean,cyrillic,arabic,te,ka").
+    ocr_fallback_langs: str = ""
+    ocr_upscale: float = Field(default=2.5, ge=1.0, le=5.0)
+    # Minimum confidence below which a read is treated as "weak" (retry / defer to poller).
+    ocr_min_confidence: float = Field(default=0.55, ge=0.0, le=1.0)
+
+    # --- capture / trigger -------------------------------------------------
+    capture_backend: CaptureBackend = "dxcam"
+    capture_fps: int = Field(default=8, ge=1, le=60)
+    calibration_profile: str = "1920x1080"
+    # OpenCV template-match score [0..1] required to fire the loading-screen trigger.
+    anchor_match_threshold: float = Field(default=0.80, ge=0.0, le=1.0)
+    # How many frames to OCR across the loading window before picking best-confidence.
+    capture_frames_per_detection: int = Field(default=6, ge=1, le=30)
+
+    # --- browser / session -------------------------------------------------
+    headless: bool = True
+    # Persistent Chromium user-data dir (cookies/session survive restarts).
+    browser_profile_dir: Path | None = None  # default derived under data_dir
+    use_stealth: bool = True
+
+    # --- resolver ----------------------------------------------------------
+    # MR/LP tolerance when matching an OCR'd rating to a search candidate (absorbs OCR slips).
+    rating_match_tolerance: int = Field(default=25, ge=0)
+
+    # --- poller ------------------------------------------------------------
+    poll_interval_s: float = Field(default=10.0, ge=2.0)
+
+    # --- pacing / circuit breaker (light) ----------------------------------
+    delay_min_s: float = Field(default=1.0, ge=0.0)
+    delay_max_s: float = Field(default=2.5, ge=0.0)
+    backoff_base_s: float = Field(default=3.0, ge=0.0)
+    backoff_max_s: float = Field(default=120.0, ge=0.0)
+    circuit_breaker_threshold: int = Field(default=5, ge=1)
+
+    # --- GUI ----------------------------------------------------------------
+    game_window_title: str = Field(
+        default="Street Fighter 6",
+        description="Foreground-window title substring that means the game is active "
+                    "(triggers auto-compact; point it at any window title to test).",
+    )
+    overlay_opacity: float = Field(default=0.88, ge=0.5, le=1.0)
+    overlay_corner: Literal["TL", "TR", "BL", "BR"] = "TL"
+    overlay_scale: float = Field(
+        default=1.0, ge=0.5, le=1.3,
+        description="Size multiplier for the in-game stats card (0.5–1.3). Shrink it "
+                    "so it takes less of the screen during a match.",
+    )
+    overlay_auto_hide_s: int = Field(
+        default=0, ge=0, le=120,
+        description="Seconds the stats card stays up before hiding itself (0 = keep it "
+                    "until the next opponent). The compact bar remains as the minimal "
+                    "glance, and Ctrl+Alt+O recalls the card.",
+    )
+
+    # --- logging -----------------------------------------------------------
+    log_level: str = "INFO"
+
+    # ---- derived paths ----------------------------------------------------
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "scout.sqlite3"
+
+    @property
+    def log_dir(self) -> Path:
+        return self.data_dir / "logs"
+
+    @property
+    def resolved_browser_profile_dir(self) -> Path:
+        return self.browser_profile_dir or (self.data_dir / "user-data-dir")
+
+    @property
+    def storage_state_path(self) -> Path:
+        return self.data_dir / "storageState.json"
+
+    @property
+    def ocr_fallback_lang_list(self) -> list[str]:
+        return [x.strip() for x in self.ocr_fallback_langs.split(",") if x.strip()]
+
+    def calibration_path(self, profile: str | None = None) -> Path:
+        """Where ``calibrate`` *writes* a profile (user calibration dir)."""
+        return self.calibration_dir / f"{profile or self.calibration_profile}.json"
+
+    def find_calibration(self, profile: str | None = None) -> Path | None:
+        """Locate a profile to *load*: user calibration first, then a packaged preset."""
+        user = self.calibration_path(profile)
+        if user.exists():
+            return user
+        preset = Path(__file__).parent / "presets" / f"{profile or self.calibration_profile}.json"
+        return preset if preset.exists() else None
+
+    def find_reference(self) -> Path | None:
+        """Locate the normalized reading-area reference (scaled to any 16:9 resolution).
+
+        User override in the calibration dir wins, else the packaged reference."""
+        user = self.calibration_dir / "reference.json"
+        if user.exists():
+            return user
+        ref = Path(__file__).parent / "presets" / "reference.json"
+        return ref if ref.exists() else None
+
+    def ensure_dirs(self) -> None:
+        for d in (self.data_dir, self.calibration_dir, self.log_dir,
+                  self.resolved_browser_profile_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+
+@functools.lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Cached settings accessor. Call :meth:`Settings.ensure_dirs` after first load."""
+    s = Settings()
+    s.ensure_dirs()
+    return s

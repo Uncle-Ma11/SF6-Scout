@@ -1,0 +1,224 @@
+# SF6 Live Opponent Scout
+
+A Windows desktop tool that, the moment you're matched in **Street Fighter 6**, reads who
+your opponent is off the loading/VS screen via **local OCR** and shows their Buckler's Boot
+Camp stats **live**, overlaid on screen — in time to be useful from game 1.
+
+Built from [`docs/live-scout-implementation-plan.md`](docs/live-scout-implementation-plan.md)
+(reusing the authenticated-session / fetch design from
+[`docs/cfn-collector-implementation-guide.md`](docs/cfn-collector-implementation-guide.md)).
+
+> **Responsible-use posture.** This reads other players' public-on-Buckler's stats through
+> an undocumented endpoint via your own logged-in session. Volume is tiny (≈1 search + 1
+> profile fetch per opponent, a few per session) — indistinguishable from browsing Buckler's
+> yourself. Keep it that way: data stays **local** (SQLite), nothing is uploaded or
+> redistributed. **No game-client tampering** — screen pixels only, *no memory reading, no
+> packet interception* (those are bannable ToS violations and are out of scope). A
+> research-posture tradeoff, not legal advice.
+
+---
+
+## How it works
+
+```
+SF6 (borderless windowed)
+  └─ capture loop (dxcam) ──▶ anchor template match ──▶ loading screen detected
+        └─ OCR name + MR/LP + character (PaddleOCR, multi-frame best-confidence)
+              └─ resolve: search Buckler's by name, disambiguate by MR/LP ─▶ short_id
+                    └─ fetch /profile/{short_id}/play ─▶ flatten ─▶ OVERLAY card
+  in parallel: poll YOUR battle-log every ~10s ─▶ authoritative opponent short_id
+        └─ confirms a good OCR read, or corrects/drives a bad/missed one (games 2/3+)
+```
+
+- **OCR is for speed** (identify during game 1). **Polling is the source of truth** — Buckler's
+  logs the finished match within ~1–3 min and hands back the exact `short_id`.
+- **Session-scoped history:** every opponent this run is cached; rematches are instant and
+  listed in the control window. The cache is cleared each run.
+
+---
+
+## Requirements
+
+- **Windows** (Win11 recommended). The overlay + Desktop Duplication capture need the game
+  **not** in exclusive fullscreen — set SF6 to **Borderless windowed** in display options.
+- **Python 3.11+**.
+- A logged-in **Capcom ID** (your main account is fine; volume is benign).
+
+## Install
+
+```powershell
+python -m venv .venv; .\.venv\Scripts\Activate.ps1
+pip install -e ".[paddle]"      # core + PaddleOCR (primary engine)
+# alternatives: .[easyocr]  or  .[tesseract]   (tesseract also needs the system binary)
+playwright install chromium     # one-time browser download for the authed session
+```
+
+Then copy `.env.example` → `.env` and fill in what you need (all optional to start):
+
+```powershell
+Copy-Item .env.example .env
+```
+
+## Quick start
+
+```powershell
+sf6-scout auth                  # opens a browser; log in to Capcom ID once (session persists)
+sf6-scout calibrate             # drag boxes over BOTH players' name/rating + the trigger anchor
+# in .env: SF6_YOUR_FIGHTER_NAME (your in-game player name — the only identity input the
+#          scout needs; it's how it tells which side is you) and SF6_YOUR_CFN_ID (auth prints it)
+sf6-scout run                   # launches the overlay + control window; press Start
+```
+
+**M1 — prove OCR works first** (the feasibility gate, before anything else): collect ~15–20
+real loading-screen captures and run
+
+```powershell
+sf6-scout ocr-test path\to\capture.png    # auto-detects resolution, derives the reading areas,
+                                          # prints both sides + the picked opponent
+sf6-scout ocr-test path\to\capture.png --whole   # or dump ALL text on the image (debugging)
+```
+
+No calibration needed: the **reading areas are stored as screen fractions** (a normalized
+reference, OCR-verified at 3840×2160 / 2560×1440 / 1920×1080 / 1280×720) and **auto-scaled to
+whatever resolution the capture is** — so any 16:9 monitor works out of the box. `--profile WxH`
+forces a specific saved calibration if you have one.
+
+**Capture format:** feed full-screen **PNG** captures (the live capturer grabs the whole primary
+monitor). `Win+PrtScn` (lossless full-screen PNG → `Pictures\Screenshots`) is ideal; `Win+Shift+S`
+works only in its **Fullscreen** snip mode — a partial snip changes the aspect ratio so the
+fractions won't line up. Non-16:9 monitors (ultrawide/16:10) need an explicit `calibrate`.
+
+Target: rating (MR/LP) correct ≥ ~95%, name exact/close ≥ ~80%. If that holds, proceed.
+
+## CLI
+
+| Command | What it does |
+| --- | --- |
+| `sf6-scout auth` | Headed manual login; persists the session. Prints your CFN id. |
+| `sf6-scout calibrate [--image <file>]` | Drag region boxes + anchor over a screenshot; saves `calibration/<WxH>.json`. `--image` calibrates against a saved capture instead of a live grab. |
+| `sf6-scout run` | Launch the live scout (overlay + control window). |
+| `sf6-scout ocr-test <img> [--profile P] [--whole]` | OCR a still image (M1 tool). Auto-detects resolution and derives the reading areas; `--profile` forces a saved one, `--whole` dumps all text. |
+| `sf6-scout purge [--all] [-y]` | Delete the cache/session. `--all` also removes calibration + browser profile (logs out). |
+
+Configuration is via env vars (`SF6_` prefix) / `.env` — see `.env.example` and
+`src/sf6_scout/config.py`.
+
+---
+
+## ⚠️ Discovery checklist — confirm live before relying on it
+
+The site is a Next.js app whose `buildId` and seasonal schema rotate, so several exact
+shapes are **best-effort guesses** in code, isolated behind tolerant extractors (null over
+throw) and centralised constants. Confirm each in a logged-in **headed** browser (run with
+`SF6_HEADLESS=false`, open DevTools) and fix the one spot noted:
+
+- [ ] **Loading-screen layout** — anchor + region coords per resolution. The VS screen shows
+      **two players** (the scout reads both sides and picks the opponent — the side that isn't
+      you, via `SF6_YOUR_FIGHTER_NAME` / `SF6_YOUR_SIDE`). Each banner stacks 3 lines: **player
+      name** (top) → **club name** (middle, with the club icon) → comment (bottom). Box the
+      **top/name** line (e.g. `上手くなりたい`), *not* the club line (e.g. `shinsangoku`).
+      Player names are often CJK; the default `SF6_OCR_LANG=ch` reads Latin + Chinese +
+      Japanese in one PP-OCR model. For the long tail of other scripts, set
+      `SF6_OCR_FALLBACK_LANGS` (e.g. `korean,cyrillic`) — those models are tried only when
+      the primary read is weak, and the battle-log poller backstops anything still unread. The
+      Chinese UI labels MR as `M评分` (handled) and shows a separate `积分` points counter
+      (ignored) — pick `MR`/`LP` in the calibrate dialog if the label can't be auto-read. → the
+      reading areas live as screen fractions in `presets/reference.json` (OCR-verified, derived
+      from a real 4K capture) and auto-scale to any 16:9 resolution; the trigger **anchor** still
+      needs a per-monitor `calibrate`.
+- [x] **Search endpoint** — **confirmed live (2026-07-18).**
+      `/fighterslist/search/result?fighter_id=<name>&page=1` — `page` is **required**
+      (400 without it); name search needs ≥4 chars (UI rule). Results (SSR *and* data
+      route) carry `fighter_banner_list[]` with `personal_info.{short_id,fighter_id}`,
+      `favorite_character_league_info.{master_rating,league_point}`,
+      `favorite_character_name` — MR/LP included, so no banner expansion needed. The
+      name match is **substring**, which also absorbs tail-truncated OCR names. → `resolver.py`.
+- [x] **`/play` Results JSON** — **confirmed against a live page.** `fighter_banner_info`
+      (`personal_info.fighter_id`, `favorite_character_id`, `favorite_character_league_info`,
+      `main_circle.circle_name`) + `play` (`character_win_rates[]`, `character_win_rates_by_rival_character[]`).
+      Overall = the `character_id:253` "Any" row; `254` "Random" is excluded. → `fetcher.py`.
+- [x] **OCR → resolve → fetch, end-to-end** — verified live on 9 real 4K captures
+      (2026-07-18): 9/9 MR reads exact, 9/9 opponent-side picks, 9/9 resolved to the
+      right `short_id` (incl. two tail-truncated long names and a 100-candidate common
+      name disambiguated by MR), 9/9 `/play` fetches with overall/top-character/vs-your-
+      character/battle stats populated.
+- [ ] **Battle-log ingestion latency** — play one game, poll `/battlelog`, time until the
+      replay appears (decides whether polling helps by game 2). → tune `SF6_POLL_INTERVAL_S`.
+- [ ] **Own CFN id path** — the pageProps location of the logged-in user. → `session.py`
+      `_scan_for_own_short_id`; fallback is to set `SF6_YOUR_CFN_ID` manually.
+
+**Confirmed live:**
+- **Headless is hard-blocked**: Buckler's WAF returns **403 for headless Chromium on
+  every request** — page navigations *and* `context.request` data-route fetches, classic
+  headless-shell and new-headless (`channel="chromium"`) alike (verified 2026-07-18).
+  Run with `SF6_HEADLESS=false` and minimize the window; headed passes with stealth.
+- **Long names overflow the name crop** (~13 chars at the fixed banner width): e.g.
+  `Thinkspaghetti` OCRs as `Thinkspaghett`. Harmless in practice — the search endpoint's
+  substring match + MR disambiguation resolved 9/9 including these (don't widen the
+  crop: banner decor art contains letter shapes that would pollute the read).
+- Login: credential login (email/password + age-gate) works; the logged-in signal is the
+  **`buckler_id` cookie** (the home page loads when logged out, so a URL check is a false
+  positive — `is_authed` checks the cookie).
+- Fetch: profile data comes from the **Next.js data route**
+  `…/_next/data/{buildId}/en/profile/{id}/play.json` (reliable JSON; the HTML `__NEXT_DATA__`
+  is flaky on deep-links). buildId is auto-refreshed on a 404. **stealth must be applied**
+  (`Stealth().apply_stealth_sync`) or profile routes 403.
+- Profile/stats route `…/profile/{short_id}/play`; battle-log `…/profile/{id}/battlelog/{mode}`.
+- Replay fields `player{1,2}_info.player.short_id` — `poller.py`.
+
+---
+
+## Architecture
+
+```
+src/sf6_scout/
+  config.py     pydantic-settings; region-preset lookup
+  log.py        stdlib logging (console + rotating file)
+  capture.py    dxcam/mss capture, anchor template match, region model + calibration I/O
+  ocr.py        preprocess + Paddle/EasyOCR/Tesseract engines + multi-frame aggregator
+  session.py    Playwright (persistent context) on its own thread; auth; __NEXT_DATA__ reads
+  build_id.py   Next.js buildId extract/cache
+  resolver.py   name + MR/LP -> short_id (search + disambiguation)
+  fetcher.py    short_id -> /play -> flattened ScoutCard (tolerant)
+  poller.py     battle-log parse -> authoritative opponent short_id
+  extract.py    tolerant JSON helpers shared by the parsers
+  db.py         session-scoped SQLite opponent cache
+  ratelimit.py  polite spacing + light backoff + circuit breaker
+  overlay.py    click-through, always-on-top scouting card (Qt): the opponent's
+                behavioural battle stats (avg/match, last 100 games) — whichever
+                you tick on the OVERLAY tab; opacity + screen corner configurable
+  control.py    the Boot Camp window (Qt, Buckler-styled tabs): SCOUT (start/stop,
+                history, log) · OVERLAY (stat selection, appearance, preview) ·
+                SETTINGS (player identity + capture specs -> .env)
+  theme.py      Buckler's Boot Camp look — site-verified tokens, app-wide QSS
+                (Fusion), angled gold section headers
+  compact.py    in-game compact bar + game-foreground watcher: auto-collapses the
+                GUI to a ~260x36 translucent pill while SF6 is focused
+  settings_store.py  .env write-back + validation + live-vs-restart classification
+                (Qt-free, unit-tested)
+  settings_page.py   the SETTINGS tab form (emits changes; ScoutApp persists)
+  calibrate.py  drag-box calibration dialog (Qt)
+  app.py        the state machine + worker threads, wired via Qt signals/slots
+  cli.py        subcommand dispatch
+```
+
+**Threads** (Qt signals/slots across them; see `app.py`): main/GUI · browser (Playwright,
+sync API, concurrency 1) · capture+OCR · battle-log poller · controller (the data-flow
+brain). Workers only emit signals; the controller does all blocking network work on its own
+thread so the GUI never freezes.
+
+## Tests
+
+```powershell
+pip install -e ".[dev]"
+$env:PYTHONPATH = "src"; python -m pytest tests/ -q
+```
+
+`tests/test_core.py` covers the dependency-free core (extractors, OCR postprocessing, the
+cache, MR/LP disambiguation, the `/play` flattener, the battle-log parser, the rate limiter)
+— it runs without cv2/Qt/Playwright/an OCR engine.
+
+## Out of scope
+
+Memory reading / packet interception (**never**); bulk dataset collection; console support;
+cloud / vision-LLM OCR; any public service or data redistribution.

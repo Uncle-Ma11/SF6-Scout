@@ -1,0 +1,53 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sf6-scout"
+version = "0.1.0"
+description = "SF6 Live Opponent Scout — read the opponent off the VS screen and show their Buckler's stats live."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "StreetFessor6" }]
+
+# Core runtime deps. Kept deliberately lean; the genuinely heavy / platform-specific
+# pieces (OCR engines, stealth) live in optional extras below so that, e.g., `auth`
+# or `purge` don't drag in paddlepaddle or torch.
+dependencies = [
+    "pydantic>=2.6",
+    "pydantic-settings>=2.2",
+    "python-dotenv>=1.0",
+    "numpy>=1.26",
+    "opencv-python>=4.9",      # CV trigger + OCR preprocessing
+    "playwright>=1.43",        # authenticated session / fetch
+    "PySide6>=6.6",            # overlay + control panel (one toolkit)
+    "mss>=9.0",                # cross-platform screen-capture fallback
+    "dxcam>=0.0.5; sys_platform == 'win32'",  # fastest capture on Win11
+]
+
+[project.optional-dependencies]
+# Local OCR engines — pick one (PaddleOCR is the primary per the plan).
+paddle = ["paddleocr>=2.7", "paddlepaddle>=2.6"]
+easyocr = ["easyocr>=1.7"]
+tesseract = ["pytesseract>=0.3.10"]
+# Optional anti-detection layer for Playwright.
+stealth = ["playwright-stealth>=1.0.6"]
+dev = ["pytest>=8.0", "ruff>=0.4"]
+
+[project.scripts]
+sf6-scout = "sf6_scout.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sf6_scout"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/sf6_scout/presets" = "sf6_scout/presets"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]  # line length handled by formatter; long discovery-comment lines are fine
