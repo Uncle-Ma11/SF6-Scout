@@ -1,0 +1,642 @@
+"""Dependency-free unit tests for the scout's core logic.
+
+Covers the tolerant JSON extractors, the OCR text postprocessing (digit fixups,
+multi-frame voting), the SQLite cache, name+MR/LP disambiguation, the /play flattener,
+the battle-log parser, and the rate limiter. None of this needs cv2 / Qt / Playwright /
+an OCR engine, so it runs anywhere pydantic+numpy are installed.
+"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from sf6_scout import extract as ex
+from sf6_scout import fetcher, ocr, poller, resolver
+from sf6_scout.capture import (
+    Regions,
+    SideRegions,
+    is_16_9,
+    regions_from_reference,
+    resolve_regions,
+)
+from sf6_scout.config import Settings
+from sf6_scout.db import CONFIRMED, RESOLVED, UNRESOLVED, Database
+from sf6_scout.ocr import OcrAggregator, OcrResult, _MultiLangEngine, pick_opponent
+from sf6_scout.ratelimit import RateLimiter
+
+
+# --------------------------------------------------------------------------- extract
+def test_extract_dig_and_first():
+    obj = {"a": {"b": [{"c": 1}, {"c": 2}]}}
+    assert ex.dig(obj, "a", "b", 1, "c") == 2
+    assert ex.dig(obj, "a", "x", default="z") == "z"
+    assert ex.first(obj, [("nope",), ("a", "b", 0, "c")]) == 1
+
+
+def test_find_key_prefers_top_level():
+    obj = {"win": 1200, "table": [{"win": 5}]}
+    assert ex.find_key(obj, "wins", "win") == 1200
+
+
+def test_find_array_of():
+    obj = {"x": {"list": [{"character_name": "Ken", "win": 1}]}}
+    arr = ex.find_array_of(obj, ["character_name", "win"])
+    assert arr and arr[0]["character_name"] == "Ken"
+    assert ex.find_array_of(obj, ["missing"]) is None
+
+
+def test_winrate():
+    assert ex.winrate(3, 1) == 75.0
+    assert ex.winrate(0, 0) is None
+    assert ex.winrate(None, 5) is None
+
+
+# --------------------------------------------------------------------------- ocr parsing
+def test_parse_rating_digit_fixups_and_kind():
+    # "MR l85O" -> 1850 (l->1, O->0), kind MR
+    val, kind, conf = ocr.parse_rating([("MR l85O", 0.9)])
+    assert val == 1850 and kind == "MR"
+    val, kind, _ = ocr.parse_rating([("LP 12,345", 0.8)])
+    assert val == 12345 and kind == "LP"
+
+
+def test_ocr_aggregator_votes_rating_and_best_name():
+    agg = OcrAggregator()
+    agg.add(OcrResult(name="Daigo", rating=1850, rating_kind="MR",
+                      name_confidence=0.7, rating_confidence=0.6))
+    agg.add(OcrResult(name="Daigo", rating=1850, rating_kind="MR",
+                      name_confidence=0.9, rating_confidence=0.6))
+    agg.add(OcrResult(name="Daigo", rating=1859, rating_kind="MR",  # single slip
+                      name_confidence=0.5, rating_confidence=0.4))
+    best = agg.best()
+    assert best.name == "Daigo"
+    assert best.name_confidence == pytest.approx(0.9)
+    assert best.rating == 1850  # vote beats the one-frame 1859 slip
+    assert best.rating_kind == "MR"
+
+
+def test_ocr_result_is_weak():
+    assert OcrResult(name=None).is_weak(0.5)
+    assert OcrResult(name="x", name_confidence=0.3).is_weak(0.5)
+    assert not OcrResult(name="x", name_confidence=0.8).is_weak(0.5)
+
+
+def test_parse_rating_chinese_ui_ignores_points():
+    # "M评分1635  153497积分": the rating is 1635 (MR), NOT the larger 积分 points counter,
+    # even though the points read has higher raw confidence.
+    val, kind, _ = ocr.parse_rating([("M评分1635", 0.92), ("153497积分", 0.96)])
+    assert val == 1635 and kind == "MR"
+
+
+def test_parse_rating_handles_merged_line():
+    # Whole rating line returned as ONE read -> still picks the 4-digit MR over the
+    # 6-digit points counter (per-token split + long-number penalty).
+    val, kind, _ = ocr.parse_rating([("M评分1601 242725积分", 0.9)])
+    assert val == 1601 and kind == "MR"
+
+
+def test_parse_rating_recovers_mr_when_points_digit_merges():
+    # Low-res merge: "M评分16132" = MR 1613 + the first points digit fused on. MR is always
+    # 4 digits, so recover 1613 (not 16132). The 6-digit 积分 counter must NOT be truncated.
+    val, kind, _ = ocr.parse_rating([("M评分16132", 0.95)])
+    assert val == 1613 and kind == "MR"
+    val, _, _ = ocr.parse_rating([("16132", 0.95)], kind_hint="MR")   # digits-only + hint
+    assert val == 1613
+    # A real 6-digit points number with its label is still rejected, not truncated to 4.
+    val, _, _ = ocr.parse_rating([("M评分1635", 0.9), ("153497积分", 0.95)])
+    assert val == 1635
+
+
+def test_parse_rating_lp_label():
+    val, kind, _ = ocr.parse_rating([("LP 12,345", 0.8)])
+    assert val == 12345 and kind == "LP"
+
+
+# --------------------------------------------------------------------------- multilang OCR
+class _FakeEng:
+    def __init__(self, reads):
+        self.reads = reads
+        self.calls = 0
+
+    def recognize(self, _image):
+        self.calls += 1
+        return self.reads
+
+
+def test_multilang_skips_fallback_when_primary_confident():
+    primary = _FakeEng([("Daigo", 0.95)])
+    fb = _FakeEng([("WRONG", 0.99)])
+    eng = _MultiLangEngine(primary, [lambda: fb], threshold=0.55)
+    assert eng.recognize(None) == [("Daigo", 0.95)]
+    assert fb.calls == 0  # lazy: fallback never consulted/loaded
+
+
+def test_multilang_falls_back_when_primary_weak():
+    primary = _FakeEng([("???", 0.2)])           # primary can't read the script
+    fb = _FakeEng([("정훈", 0.9)])        # a Korean-model read
+    eng = _MultiLangEngine(primary, [lambda: fb], threshold=0.55)
+    assert eng.recognize(None) == [("정훈", 0.9)]
+
+
+def test_multilang_keeps_best_when_all_weak():
+    primary = _FakeEng([("a", 0.30)])
+    fb = _FakeEng([("b", 0.40)])
+    eng = _MultiLangEngine(primary, [lambda: fb], threshold=0.55)
+    assert eng.recognize(None) == [("b", 0.40)]   # nothing clears the bar -> highest conf
+
+
+# --------------------------------------------------------------------------- pick_opponent
+def _r(name):
+    return OcrResult(name=name, name_confidence=0.9)
+
+
+def test_pick_opponent_by_your_name():
+    sides = {"left": _r("theBCnation"), "right": _r("shinsangoku")}
+    label, opp = pick_opponent(sides, your_name="shinsangoku")
+    assert label == "left" and opp.name == "theBCnation"
+    # fuzzy: a near match to our name still identifies us as the other side
+    label, opp = pick_opponent(sides, your_name="theBCnaton")  # typo'd self
+    assert label == "right" and opp.name == "shinsangoku"
+
+
+def test_pick_opponent_by_your_side():
+    sides = {"left": _r("me"), "right": _r("them")}
+    label, opp = pick_opponent(sides, your_side="left")  # I'm on the left
+    assert label == "right" and opp.name == "them"
+
+
+def test_pick_opponent_single_side_and_empty():
+    label, opp = pick_opponent({"left": _r("only")})
+    assert label == "left" and opp.name == "only"
+    assert pick_opponent({"left": None, "right": None}) is None
+
+
+# --------------------------------------------------------------------------- Regions schema
+def test_regions_dual_side_round_trip():
+    r = Regions(
+        resolution=(3840, 2160),
+        left=SideRegions(name=(1, 2, 3, 4), rating=(5, 6, 7, 8)),
+        right=SideRegions(name=(9, 10, 11, 12), rating=(13, 14, 15, 16),
+                          character=(17, 18, 19, 20)),
+        rating_kind_hint="MR",
+    )
+    back = Regions.from_dict(r.to_dict())
+    assert back.left.name == (1, 2, 3, 4)
+    assert back.right.character == (17, 18, 19, 20)
+    assert back.rating_kind_hint == "MR"
+    assert [lbl for lbl, _ in back.sides] == ["left", "right"]
+
+
+def test_regions_loads_legacy_single_side():
+    legacy = {"resolution": [1920, 1080],
+              "regions": {"name": [1, 2, 3, 4], "rating": [5, 6, 7, 8]}}
+    r = Regions.from_dict(legacy)
+    assert r.left.name == (1, 2, 3, 4)
+    assert r.right is None
+    assert [lbl for lbl, _ in r.sides] == ["left"]
+
+
+# --------------------------------------------------------------------- resolution scaling
+def test_is_16_9():
+    for w, h in [(1920, 1080), (2560, 1440), (3840, 2160), (1280, 720), (1366, 768)]:
+        assert is_16_9(w, h), (w, h)
+    assert not is_16_9(2560, 1080)   # 21:9 ultrawide
+    assert not is_16_9(1920, 1200)   # 16:10
+
+
+def test_regions_from_reference_scales_and_has_no_anchor():
+    ref = {"rating_kind_hint": "MR", "sides": {
+        "left": {"name": [0.1, 0.8, 0.05, 0.03], "rating": [0.0, 0.9, 0.06, 0.02]},
+        "right": {"name": [0.7, 0.8, 0.05, 0.03], "rating": [0.87, 0.9, 0.06, 0.02]}}}
+    r = regions_from_reference(ref, 1920, 1080)
+    assert r.resolution == (1920, 1080)
+    assert r.left.name == (192, 864, 96, 32)
+    assert r.right.rating == (1670, 972, 115, 22)
+    assert r.rating_kind_hint == "MR"
+    assert r.anchor is None
+
+
+def test_resolve_regions_derives_from_packaged_reference():
+    s = Settings()
+    regions, source = resolve_regions(s, 1920, 1080)
+    assert regions is not None and source == "derived-from-reference"
+    assert regions.left.name[0] == round(0.16536458 * 1920)
+    assert [lbl for lbl, _ in regions.sides] == ["left", "right"]
+
+
+def test_reference_round_trips_to_verified_4k():
+    # The normalized reference must reproduce the OCR-verified 3840x2160 boxes exactly.
+    regions, _ = resolve_regions(Settings(), 3840, 2160)
+    assert regions.left.name == (635, 1812, 340, 62)
+    assert regions.right.name == (2715, 1808, 300, 66)
+    assert regions.left.rating == (15, 1992, 260, 58)
+    assert regions.right.rating == (3360, 1992, 262, 58)
+
+
+def test_resolve_regions_rejects_non_16_9():
+    regions, source = resolve_regions(Settings(), 2560, 1080)  # 21:9
+    assert regions is None
+    assert "16:9" in source
+
+
+# --------------------------------------------------------------------------- db
+def _temp_db() -> Database:
+    fd, path = tempfile.mkstemp(suffix=".sqlite3")
+    os.close(fd)
+    db = Database(Path(path))
+    db.start_session("rank", "Ken")
+    return db
+
+
+def test_db_record_dedup_and_resolve():
+    db = _temp_db()
+    rid1 = db.record_ocr("Daigo", 1850, "MR", "Ken", 0.6)
+    rid2 = db.record_ocr("Daigo", 1850, "MR", "Ken", 0.9)  # same signature -> same row
+    assert rid1 == rid2
+    cached = db.get_cached("Daigo", 1850)
+    assert cached["ocr_confidence"] == pytest.approx(0.9)  # kept higher conf
+    assert cached["resolution"] == UNRESOLVED
+
+    db.set_resolved(rid1, "ABC123", RESOLVED)
+    db.set_stats(rid1, {"overall_win_rate": 60.0}, {"raw": True})
+    row = db.get_by_short_id("ABC123")
+    assert row["short_id"] == "ABC123"
+    assert row["stats"]["overall_win_rate"] == 60.0
+    assert row["resolution"] == RESOLVED
+
+    # MAX(resolution): confirming never downgrades
+    db.set_resolved(rid1, "ABC123", CONFIRMED)
+    assert db.get_row(rid1)["resolution"] == CONFIRMED
+    db.close()
+
+
+def test_db_create_for_short_id_distinct_rows():
+    db = _temp_db()
+    a = db.create_for_short_id("AAA")
+    b = db.create_for_short_id("BBB")
+    assert a != b
+    assert len(db.list_opponents()) == 2
+    db.close()
+
+
+def test_db_clear_other_sessions():
+    db = _temp_db()
+    db.record_ocr("Old", 100, "LP", None, 0.5)
+    db.start_session("rank", "Ken")  # new session
+    db.record_ocr("New", 200, "LP", None, 0.5)
+    db.clear_other_sessions()
+    names = {o["name"] for o in db.list_opponents()}
+    assert names == {"New"}
+    db.close()
+
+
+# --------------------------------------------------------------------------- fetcher
+def _play_props():
+    """Minimal real-shaped /play pageProps (confirmed schema)."""
+    return {
+        "fighter_banner_info": {
+            "personal_info": {"fighter_id": "Daigo", "short_id": 99},
+            "favorite_character_id": 2,
+            "favorite_character_league_info": {"master_rating": 1850, "league_point": 25000},
+            "main_circle": {"circle_name": "SomeClub"},
+        },
+        "play": {
+            "character_win_rates": [
+                {"character_id": 1, "character_name": "Ryu", "battle_count": 100, "win_count": 80},
+                {"character_id": 2, "character_name": "Ken", "battle_count": 200, "win_count": 110},
+                # "Any" aggregate (must be excluded from per-char, used as overall):
+                {"character_id": 253, "character_alpha": "ANY", "character_name": "Any",
+                 "battle_count": 300, "win_count": 190},
+                {"character_id": 254, "character_alpha": "RANDOM", "character_name": "Random",
+                 "battle_count": 7, "win_count": 1},
+            ],
+            "character_win_rates_by_rival_character": [
+                {"character_id": 2, "rival_character_win_rates": [
+                    {"rival_character_id": 1, "rival_character_name": "Ryu",
+                     "battle_count": 40, "win_count": 30}]},
+            ],
+            "battle_stats": {"throw_count": 2, "throw_tech": 0.3, "corner_time": 11.9},
+        },
+    }
+
+
+def test_flatten_play_real_schema():
+    card = fetcher.flatten_play(_play_props(), short_id="X1", your_character="Ryu")
+    assert card.name == "Daigo"
+    assert (card.rating, card.rating_kind) == (1850, "MR")       # master_rating > 0 -> MR
+    assert card.main_character == "Ken"                          # favorite_character_id=2
+    assert (card.overall_wins, card.overall_matches) == (190, 300)  # the "Any" row
+    assert card.overall_win_rate == pytest.approx(63.3)
+    names = [t.character for t in card.top_characters]
+    assert "Any" not in names and "Random" not in names         # pseudo-chars excluded
+    assert card.top_characters[0].character == "Ken"            # most matches
+    # opponent's main (Ken) vs your Ryu: 30/40 = 75%
+    assert card.vs_your_character.character == "Ryu"
+    assert card.vs_your_character.win_rate == pytest.approx(75.0)
+    assert not card.partial
+
+
+def test_flatten_play_captures_battle_stats():
+    card = fetcher.flatten_play(_play_props(), short_id="X1")
+    assert card.battle_stats["throw_tech"] == 0.3      # "Throw Escapes"
+    assert card.battle_stats["corner_time"] == 11.9    # raw blob keeps non-core fields
+    rows = fetcher.battle_stat_rows(card)
+    assert ("Throws", "Throw Escapes", 0.3) in rows
+    # Corner Pressure is not one of the core-7 focus stats -> never a display row.
+    assert all(g != "Corner Pressure" for g, _, _ in rows)
+
+
+def test_flatten_play_lp_when_not_master():
+    props = _play_props()
+    props["fighter_banner_info"]["favorite_character_league_info"] = {
+        "master_rating": 0, "league_point": 12500}
+    card = fetcher.flatten_play(props, short_id="X3")
+    assert (card.rating, card.rating_kind) == (12500, "LP")
+
+
+def test_flatten_play_partial_on_unknown_schema():
+    card = fetcher.flatten_play({"totally": {"different": "shape"}},
+                                short_id="X2", your_character="Ken")
+    assert card.partial is True
+    assert card.short_id == "X2"  # never throws
+
+
+# --------------------------------------------------------------------------- resolver
+class _FakeSession:
+    def __init__(self, pages: dict[str, dict]):
+        self.pages = pages
+        self.calls: list[str] = []
+
+    def get_page_props(self, url: str) -> dict:
+        self.calls.append(url)
+        for key, props in self.pages.items():
+            if key in url:
+                return props
+        return {}
+
+
+def test_resolver_disambiguates_by_rating():
+    search = {
+        "fighter_banner_list": [
+            {"short_id": "LOW", "fighter_id": "Daigo", "master_rating": 1200},
+            {"short_id": "HIGH", "fighter_id": "Daigo", "master_rating": 1850},
+        ]
+    }
+    sess = _FakeSession({"/search/": search})
+    s = Settings(rating_match_tolerance=25)
+    res = resolver.resolve(sess, OcrResult(name="Daigo", rating=1845, rating_kind="MR",
+                                           name_confidence=0.9), s)
+    assert res.ok and res.short_id == "HIGH"
+    assert res.method == "rating-match"
+
+
+def test_resolver_single_name_match():
+    search = {"fighter_banner_list": [{"short_id": "ONLY", "fighter_id": "Rare"}]}
+    sess = _FakeSession({"/search/": search})
+    res = resolver.resolve(sess, OcrResult(name="Rare", name_confidence=0.9), Settings())
+    assert res.ok and res.short_id == "ONLY" and res.method == "single"
+
+
+def test_resolver_defers_when_no_candidates():
+    sess = _FakeSession({"/search/": {"fighter_banner_list": []}})
+    res = resolver.resolve(sess, OcrResult(name="Ghost", name_confidence=0.9), Settings())
+    assert not res.ok and res.method == "none"
+
+
+def test_resolver_parses_live_search_schema():
+    # The confirmed live fighter_banner_list node shape: identity nested under
+    # personal_info, ratings under favorite_character_league_info, and a decoy
+    # short_id=0 inside main_circle.leader that must NOT be picked up.
+    node = {
+        "personal_info": {"fighter_id": "VScar1221", "short_id": 2423783763,
+                          "platform_name": "Steam"},
+        "favorite_character_league_info": {"master_rating": 1770, "league_point": 166531,
+                                           "league_rank": 36},
+        "favorite_character_name": "Sagat",
+        "main_circle": {"leader": {"fighter_id": "", "short_id": 0}},
+    }
+    sess = _FakeSession({"/search/": {"fighter_banner_list": [node]}})
+    res = resolver.resolve(sess, OcrResult(name="VScar1221", rating=1760, rating_kind="MR",
+                                           name_confidence=0.9), Settings())
+    assert res.ok and res.short_id == "2423783763" and res.method == "rating-match"
+    assert res.candidate.rating == 1770 and res.candidate.rating_kind == "MR"
+    assert res.candidate.character == "Sagat"
+    # MR wins over LP; the search URL uses the confirmed params.
+    assert "fighter_id=VScar1221" in sess.calls[0] and "page=1" in sess.calls[0]
+
+
+def test_selected_stat_rows_filters_and_orders():
+    bs = {"throw_tech": 0.4, "throw_count": 1.6, "drive_reversal": 0.9,
+          "drive_impact": 2.0, "drive_impact_to_drive_impact": 0.2}
+    rows = fetcher.selected_stat_rows(
+        bs, ["throw_tech", "drive_impact_to_drive_impact", "drive_reversal"])
+    # Display order follows BATTLE_STAT_GROUPS, not the selection order.
+    assert [(g, lab) for g, lab, _ in rows] == [
+        ("Drive Reversals", "Times Used"),
+        ("Drive Impacts", "Opp DI Countered With Own"),
+        ("Throws", "Throw Escapes"),
+    ]
+    assert fetcher.selected_stat_rows(bs, []) == []
+    assert len(fetcher.selected_stat_rows(bs, None)) == 5   # None -> all present keys
+    assert fetcher.selected_stat_rows(None, None) == []
+
+
+def test_core_seven_stats_are_the_options():
+    # The product focuses on these 7 core behaviours (2026-07-18 decision).
+    assert fetcher.ALL_STAT_KEYS == [
+        "drive_reversal", "drive_parry", "drive_impact", "drive_impact_to_drive_impact",
+        "throw_count", "received_throw_count", "throw_tech",
+    ]
+
+
+def test_stat_selection_roundtrip(tmp_path):
+    path = tmp_path / "overlay_stats.json"
+    # Missing file -> everything selected (the default).
+    assert fetcher.load_stat_selection(path) == fetcher.ALL_STAT_KEYS
+    fetcher.save_stat_selection(path, ["throw_tech", "bogus_key", "drive_parry"])
+    assert fetcher.load_stat_selection(path) == ["throw_tech", "drive_parry"]  # unknown dropped
+    fetcher.save_stat_selection(path, [])
+    assert fetcher.load_stat_selection(path) == []          # empty is a valid choice
+    path.write_text("not json", encoding="utf-8")
+    assert fetcher.load_stat_selection(path) == fetcher.ALL_STAT_KEYS
+
+
+# --------------------------------------------------------------------------- settings store
+def _clear_sf6_env(monkeypatch):
+    import os
+
+    for key in list(os.environ):
+        if key.startswith("SF6_"):
+            monkeypatch.delenv(key)
+
+
+def test_settings_store_env_roundtrip(tmp_path, monkeypatch):
+    from sf6_scout import settings_store as ss
+
+    _clear_sf6_env(monkeypatch)
+    env = tmp_path / ".env"
+    fresh, err = ss.save_changes(
+        {"your_fighter_name": "上手くなりたい", "capture_fps": 4}, env_path=env)
+    assert err is None
+    assert fresh.your_fighter_name == "上手くなりたい" and fresh.capture_fps == 4
+    # the file itself round-trips (what the CLI will read next launch)
+    again = Settings(_env_file=env)
+    assert again.your_fighter_name == "上手くなりたい" and again.capture_fps == 4
+
+
+def test_settings_store_rolls_back_invalid(tmp_path, monkeypatch):
+    from sf6_scout import settings_store as ss
+
+    _clear_sf6_env(monkeypatch)
+    env = tmp_path / ".env"
+    ss.save_changes({"capture_fps": 4}, env_path=env)
+    fresh, err = ss.save_changes({"capture_fps": 999}, env_path=env)  # le=60
+    assert fresh is None and err
+    assert Settings(_env_file=env).capture_fps == 4   # previous value restored
+
+
+def test_settings_store_live_vs_restart_classification():
+    from sf6_scout import settings_store as ss
+
+    live = Settings()
+    fresh = Settings(your_fighter_name="X", capture_backend="mss")
+    applied, restart = ss.apply_live(live, fresh, ["your_fighter_name", "capture_backend"])
+    assert applied == ["your_fighter_name"] and restart == ["capture_backend"]
+    # both land on the LIVE shared instance either way
+    assert live.your_fighter_name == "X" and live.capture_backend == "mss"
+
+
+def test_settings_store_environ_shadow_warning(monkeypatch):
+    from sf6_scout import settings_store as ss
+
+    monkeypatch.setenv("SF6_CAPTURE_FPS", "9")
+    assert ss.shadowed_by_environ({"capture_fps": 4}) == ["SF6_CAPTURE_FPS"]
+    assert ss.shadowed_by_environ({"capture_fps": 9}) == []  # same value: no warning
+
+
+def test_settings_store_overlay_appearance_roundtrip(tmp_path, monkeypatch):
+    from sf6_scout import settings_store as ss
+
+    _clear_sf6_env(monkeypatch)
+    env = tmp_path / ".env"
+    fresh, err = ss.save_changes(
+        {"overlay_scale": 0.7, "overlay_auto_hide_s": 12}, env_path=env)
+    assert err is None
+    assert fresh.overlay_scale == 0.7 and fresh.overlay_auto_hide_s == 12
+    # out-of-range (scale le=1.3) rejects and restores the previous value
+    rejected, err2 = ss.save_changes({"overlay_scale": 3.0}, env_path=env)
+    assert rejected is None and err2
+    assert Settings(_env_file=env).overlay_scale == 0.7
+
+
+def test_settings_store_capcom_credentials_roundtrip(tmp_path, monkeypatch):
+    from sf6_scout import settings_store as ss
+
+    _clear_sf6_env(monkeypatch)
+    env = tmp_path / ".env"
+    fresh, err = ss.save_changes(
+        {"capcom_email": "me@example.com", "capcom_password": "s3cr3t p@ss"}, env_path=env)
+    assert err is None
+    assert fresh.capcom_email == "me@example.com"
+    # the REAL secret must land in .env (not the masked "**********") and round-trip
+    assert fresh.capcom_password.get_secret_value() == "s3cr3t p@ss"
+    assert "s3cr3t p@ss" in env.read_text(encoding="utf-8")
+    assert "**********" not in env.read_text(encoding="utf-8")
+    assert Settings(_env_file=env).capcom_password.get_secret_value() == "s3cr3t p@ss"
+    # clearing the password (blank) is treated as unset (None), never SecretStr("")
+    cleared, err3 = ss.save_changes({"capcom_password": None}, env_path=env)
+    assert err3 is None and cleared.capcom_password is None
+
+
+def test_overlay_scale_and_auto_hide():
+    pytest.importorskip("PySide6", reason="overlay is a Qt widget")
+    from PySide6.QtWidgets import QApplication
+
+    from sf6_scout.overlay import _WIDTH, OverlayWindow
+
+    _app = QApplication.instance() or QApplication([])  # noqa: F841 - lifetime
+    ov = OverlayWindow()
+    # the size multiplier drives the card width and is clamped to 0.5–1.3
+    ov.set_scale(0.6)
+    assert ov._card_width() == max(150, round(_WIDTH * 0.6))
+    ov.set_scale(5.0)
+    assert ov._scale == 1.3
+    # auto-hide arms a single-shot timer only with a card up and seconds > 0
+    ov._card = {"name": "X", "battle_stats": {}}
+    ov.set_auto_hide_s(9)
+    ov._arm_auto_hide()
+    assert ov._auto_hide_ms == 9000 and ov._hide_timer.isActive()
+    ov.set_auto_hide_s(0)
+    ov._arm_auto_hide()
+    assert not ov._hide_timer.isActive()
+    ov.deleteLater()
+
+
+# --------------------------------------------------------------------------- compact mode
+def test_compact_pure_helpers():
+    pytest.importorskip("PySide6", reason="compact helpers live beside the Qt widgets")
+    from sf6_scout.compact import should_collapse, title_matches
+
+    assert title_matches("STREET FIGHTER 6", "Street Fighter 6")
+    assert title_matches("Street Fighter 6  (DirectX 12)", "street fighter 6")
+    assert not title_matches("Untitled - Notepad", "Street Fighter 6")
+    assert not title_matches(None, "x") and not title_matches("x", "")
+    # collapse rule: game foreground AND (scouting OR pinned)
+    assert should_collapse(True, True, False)
+    assert should_collapse(True, False, True)
+    assert not should_collapse(True, False, False)
+    assert not should_collapse(False, True, True)
+
+
+def test_data_route_url_preserves_query():
+    from sf6_scout.ratelimit import RateLimiter
+    from sf6_scout.session import BrowserSession
+
+    sess = BrowserSession(Settings(), RateLimiter(0, 0, 1, 2, 5))
+    base = "https://www.streetfighter.com/6/buckler"
+    assert sess._data_route_url(f"{base}/profile/123/play", "BID") == (
+        f"{base}/_next/data/BID/en/profile/123/play.json")
+    assert sess._data_route_url(
+        f"{base}/fighterslist/search/result?fighter_id=Ryu&page=1", "BID") == (
+        f"{base}/_next/data/BID/en/fighterslist/search/result.json?fighter_id=Ryu&page=1")
+
+
+# --------------------------------------------------------------------------- poller
+def test_poller_picks_opponent_side():
+    props = {
+        "replay_list": [
+            {
+                "player1_info": {"player": {"short_id": "ME"}},
+                "player2_info": {"player": {"short_id": "OPP"}},
+            }
+        ]
+    }
+    assert poller.latest_opponent_short_id(props, "ME") == "OPP"
+    # opponent on the other side too
+    props["replay_list"][0]["player1_info"]["player"]["short_id"] = "OPP2"
+    props["replay_list"][0]["player2_info"]["player"]["short_id"] = "ME"
+    assert poller.latest_opponent_short_id(props, "ME") == "OPP2"
+
+
+def test_poller_empty():
+    assert poller.latest_opponent_short_id({}, "ME") is None
+
+
+# --------------------------------------------------------------------------- ratelimit
+def test_ratelimit_backoff_and_breaker():
+    rl = RateLimiter(0, 0, 1.0, 60.0, breaker_threshold=3)
+    assert rl.backoff(0) == 1.0
+    assert rl.backoff(2) == 4.0
+    assert rl.backoff(100) == 60.0  # capped
+    assert rl.record_block() is False
+    assert rl.record_block() is False
+    assert rl.record_block() is True   # trips at threshold
+    assert rl.is_open
+    with pytest.raises(Exception):
+        rl.check()
+    rl.reset()
+    assert not rl.is_open
