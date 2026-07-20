@@ -1,0 +1,489 @@
+"""Local OCR pipeline: crop -> grayscale -> upscale -> contrast/threshold -> OCR -> postprocess.
+
+Engines (PaddleOCR primary, EasyOCR alt, Tesseract baseline) are selected by config and
+imported lazily — importing this module never forces an engine install. The names region
+is read for text; the rating region is read numerically and tagged MR vs LP.
+
+This is the module the M1 feasibility gate exercises (``sf6-scout ocr-test``).
+"""
+
+from __future__ import annotations
+
+import difflib
+import re
+from dataclasses import dataclass, field
+from typing import Protocol
+
+import numpy as np
+
+from .log import get_logger
+
+log = get_logger("ocr")
+
+# Common OCR digit confusions, applied only when a field is known-numeric (the rating).
+_DIGIT_FIXUPS = str.maketrans({"O": "0", "o": "0", "l": "1", "I": "1", "|": "1",
+                               "S": "5", "B": "8", "Z": "2", "g": "9"})
+
+# Rating-label tokens. The Chinese UI shows "M评分" (Master Rating) rather than "MR", and
+# "积分" (points) is an *accumulated-points* counter that sits next to the rating — it is
+# NOT the rating and its 6-digit value must not be mistaken for one.
+_MR_TOKENS = ("MR", "评分", "MASTER")
+_LP_TOKENS = ("LP", "LEAGUE")
+_POINTS_TOKENS = ("积分", "POINT", "PTS")
+# Above this, a number is the 积分 points counter (≫ any real MR ~1000-3000 or LP ≤ ~30000).
+_RATING_MAX = 50_000
+
+
+@dataclass
+class OcrResult:
+    name: str | None = None
+    rating: int | None = None
+    rating_kind: str | None = None        # 'MR' | 'LP' | None
+    character: str | None = None
+    name_confidence: float = 0.0
+    rating_confidence: float = 0.0
+    reads: dict = field(default_factory=dict)  # raw per-region reads, for debugging/ocr-test
+
+    @property
+    def confidence(self) -> float:
+        """Overall confidence keyed on the name (the search key)."""
+        return self.name_confidence
+
+    def is_weak(self, min_conf: float) -> bool:
+        """Weak if we have no usable name, or the name read is below threshold."""
+        return not self.name or self.name_confidence < min_conf
+
+
+# --------------------------------------------------------------------------- engines
+
+
+class OcrEngine(Protocol):
+    def recognize(self, image: np.ndarray) -> list[tuple[str, float]]:
+        """Return [(text, confidence in 0..1), ...] for the (preprocessed) image."""
+        ...
+
+
+class _PaddleEngine:
+    """Adapter for PaddleOCR, robust across the 3.x and 2.x APIs.
+
+    3.x: ``predict()`` returns ``[OCRResult]`` (dict-like) with parallel ``rec_texts`` /
+    ``rec_scores`` lists; the old ``show_log`` / ``use_angle_cls`` kwargs are gone and
+    doc-orientation/unwarping pre-models (irrelevant for tight game-text crops) default on.
+    2.x: ``ocr(img, cls=True)`` returns ``[[ [box, (text, score)], ... ]]``.
+    """
+
+    def __init__(self, lang: str):
+        import os
+
+        # paddlepaddle 3.3.x's new PIR executor crashes on the oneDNN/MKLDNN path on some
+        # CPUs (NotImplementedError: ConvertPirAttribute2RuntimeAttribute). Default MKLDNN
+        # off so inference runs; the slowdown is negligible for our few small crops.
+        # Override with PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT=True if your build handles it.
+        os.environ.setdefault("PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT", "False")
+        from paddleocr import PaddleOCR  # lazy
+
+        try:  # 3.x signature
+            self._ocr = PaddleOCR(
+                lang=lang,
+                use_doc_orientation_classify=False,
+                use_doc_unwarping=False,
+                use_textline_orientation=True,
+            )
+        except (TypeError, ValueError):  # 2.x signature
+            self._ocr = PaddleOCR(use_angle_cls=True, lang=lang, show_log=False)
+
+    def recognize(self, image: np.ndarray) -> list[tuple[str, float]]:
+        import cv2
+
+        # PaddleOCR expects a 3-channel image; our preprocess may hand it 2-D grayscale.
+        if image is not None and getattr(image, "ndim", 3) == 2:
+            image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+        if hasattr(self._ocr, "predict"):  # 3.x — note: .ocr() forwards `cls` to predict()
+            return _parse_paddle(self._ocr.predict(image))
+        try:  # 2.x
+            raw = self._ocr.ocr(image, cls=True)
+        except TypeError:
+            raw = self._ocr.ocr(image)
+        return _parse_paddle(raw)
+
+
+def _parse_paddle(raw) -> list[tuple[str, float]]:
+    """Flatten PaddleOCR 3.x or 2.x output into [(text, score), ...]."""
+    out: list[tuple[str, float]] = []
+    if not raw:
+        return out
+    for item in raw:
+        # 3.x: OCRResult (dict subclass) with parallel rec_texts / rec_scores.
+        data = item if isinstance(item, dict) else getattr(item, "res", None)
+        if isinstance(data, dict) and "rec_texts" in data:
+            texts = data.get("rec_texts") or []
+            scores = data.get("rec_scores") or []
+            for i, t in enumerate(texts):
+                out.append((str(t), float(scores[i]) if i < len(scores) else 0.0))
+            continue
+        # 2.x: item is the per-image list of [box, (text, score)] lines.
+        lines = item if isinstance(item, list) else [item]
+        for line in lines or []:
+            try:
+                text, score = line[1]
+                out.append((str(text), float(score)))
+            except (TypeError, IndexError, ValueError):
+                continue
+    return out
+
+
+class _EasyOcrEngine:
+    def __init__(self, lang: str):
+        import easyocr  # lazy
+
+        self._reader = easyocr.Reader([lang], gpu=False, verbose=False)
+
+    def recognize(self, image: np.ndarray) -> list[tuple[str, float]]:
+        out: list[tuple[str, float]] = []
+        for _box, text, conf in self._reader.readtext(image):
+            out.append((str(text), float(conf)))
+        return out
+
+
+class _TesseractEngine:
+    def __init__(self, lang: str):
+        import pytesseract  # lazy
+
+        self._pt = pytesseract
+        self._lang = "eng" if lang == "en" else lang
+
+    def recognize(self, image: np.ndarray) -> list[tuple[str, float]]:
+        from pytesseract import Output
+
+        data = self._pt.image_to_data(image, lang=self._lang, output_type=Output.DICT)
+        out: list[tuple[str, float]] = []
+        for text, conf in zip(data["text"], data["conf"], strict=False):
+            text = text.strip()
+            if not text:
+                continue
+            try:
+                c = float(conf)
+            except (TypeError, ValueError):
+                c = -1.0
+            out.append((text, max(0.0, c) / 100.0))
+        return out
+
+
+_ENGINE_CACHE: dict[tuple[str, str], OcrEngine] = {}
+
+
+def make_engine(engine: str, lang: str = "ch") -> OcrEngine:
+    """Build (and cache) an OCR engine. Engines are expensive to construct (model load)."""
+    key = (engine, lang)
+    if key in _ENGINE_CACHE:
+        return _ENGINE_CACHE[key]
+    log.info("loading OCR engine: %s (lang=%s)", engine, lang)
+    if engine == "paddle":
+        eng: OcrEngine = _PaddleEngine(lang)
+    elif engine == "easyocr":
+        eng = _EasyOcrEngine(lang)
+    elif engine == "tesseract":
+        eng = _TesseractEngine(lang)
+    else:  # pragma: no cover - guarded by config Literal
+        raise ValueError(f"unknown OCR engine: {engine!r}")
+    _ENGINE_CACHE[key] = eng
+    return eng
+
+
+def _max_conf(reads: list[tuple[str, float]]) -> float:
+    return max((c for _, c in reads), default=0.0)
+
+
+class _MultiLangEngine:
+    """Primary OCR model with confidence-gated fallback to other-language models.
+
+    The primary (e.g. PP-OCR 'ch', which reads Latin + CJK) handles almost every name;
+    only when its best read is below ``threshold`` are the fallback models tried (one per
+    extra script — Korean, Cyrillic, …), and the highest-confidence result wins. Fallback
+    models load lazily (their thunks aren't called until needed), so the common path stays
+    single-model. Anything still unread is covered by the battle-log poller.
+    """
+
+    def __init__(self, primary: OcrEngine, fallbacks, threshold: float = 0.55):
+        self._primary = primary
+        self._fallbacks = list(fallbacks)  # list of () -> OcrEngine (lazy)
+        self._threshold = threshold
+
+    def recognize(self, image: np.ndarray) -> list[tuple[str, float]]:
+        best = self._primary.recognize(image)
+        best_c = _max_conf(best)
+        if best_c >= self._threshold:
+            return best
+        for make in self._fallbacks:
+            try:
+                alt = make().recognize(image)
+            except Exception as e:  # noqa: BLE001 - a missing model shouldn't kill OCR
+                log.warning("fallback OCR model failed: %s", e)
+                continue
+            c = _max_conf(alt)
+            if c > best_c:
+                best, best_c = alt, c
+                if best_c >= self._threshold:
+                    break
+        return best
+
+
+def build_engine(
+    engine: str, lang: str, fallback_langs=(), threshold: float = 0.55
+) -> OcrEngine:
+    """Primary engine, optionally wrapped with confidence-gated multilingual fallback."""
+    primary = make_engine(engine, lang)
+    extras = [lg for lg in fallback_langs if lg and lg != lang]
+    if not extras:
+        return primary
+    thunks = [(lambda lg=lg: make_engine(engine, lg)) for lg in extras]
+    return _MultiLangEngine(primary, thunks, threshold)
+
+
+# --------------------------------------------------------------------------- preprocessing
+
+
+def preprocess(crop: np.ndarray, *, upscale: float = 2.5, binarize: bool = False) -> np.ndarray:
+    """grayscale -> upscale -> CLAHE contrast -> (optional Otsu threshold) -> denoise."""
+    import cv2  # lazy
+
+    if crop is None or crop.size == 0:
+        return crop
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    if upscale and upscale > 1.0:
+        gray = cv2.resize(gray, None, fx=upscale, fy=upscale, interpolation=cv2.INTER_CUBIC)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    gray = clahe.apply(gray)
+    if binarize:
+        gray = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
+        gray = cv2.medianBlur(gray, 3)
+    else:
+        gray = cv2.bilateralFilter(gray, 5, 50, 50)
+    return gray
+
+
+# --------------------------------------------------------------------------- field readers
+
+
+def _best(reads: list[tuple[str, float]]) -> tuple[str, float]:
+    if not reads:
+        return "", 0.0
+    text, conf = max(reads, key=lambda tc: tc[1])
+    return text.strip(), conf
+
+
+def read_name(crop: np.ndarray, engine: OcrEngine, *, upscale: float = 2.5) -> tuple[str, float]:
+    """OCR a name region. Names can carry unusual glyphs — keep the raw highest-conf read."""
+    img = preprocess(crop, upscale=upscale, binarize=False)
+    reads = engine.recognize(img)
+    # A name may OCR as multiple fragments; join in reading order, weight conf by length.
+    if not reads:
+        return "", 0.0
+    text = " ".join(t.strip() for t, _ in reads if t.strip())
+    text = re.sub(r"\s+", " ", text).strip()
+    conf = sum(c * max(1, len(t)) for t, c in reads) / sum(max(1, len(t)) for t, _ in reads)
+    return text, conf
+
+
+def parse_rating(
+    reads: list[tuple[str, float]], kind_hint: str | None = None
+) -> tuple[int | None, str | None, float]:
+    """Parse numeric rating + MR/LP tag from a set of OCR reads.
+
+    Robust to the Chinese UI ("M评分 1635   153497积分"): detects the kind from MR/LP/评分
+    labels, and scores candidate numbers so the rating wins over the much larger 积分
+    points counter — by penalising points-labelled / out-of-range values and nudging
+    toward the typical MR band. Also recovers the MR when, at low resolution, the first
+    points digit merges onto it ("M评分16132" -> 1613), since MR is always 4 digits.
+    ``kind_hint`` lets that recovery fire even when the engine didn't read the 评分 label
+    (e.g. a digits-only crop). Returns ``(value, kind, confidence)``.
+    """
+    kind: str | None = None
+    candidates: list[tuple[int, float, float]] = []  # (value, confidence, score)
+    for text, conf in reads:
+        upper = text.upper()  # .upper() leaves CJK label chars (评分/积分) unchanged
+        # Kind from labels — independent of the points counter, since a merged read
+        # ("M评分1601 242725积分") carries both 评分 (MR) and 积分 (points).
+        if any(tok in upper for tok in _MR_TOKENS):
+            kind = kind or "MR"
+        elif any(tok in upper for tok in _LP_TOKENS):
+            kind = kind or "LP"
+        # Split on whitespace so a single read like "M评分1601 242725积分" yields the
+        # rating and the points as *separate* numbers (strip thousands separators within
+        # each token, e.g. "12,345" -> 12345).
+        for token in text.translate(_DIGIT_FIXUPS).split():
+            digits = re.sub(r"[^\d]", "", token)
+            if not digits:
+                continue
+            points_label = any(tok in token.upper() for tok in _POINTS_TOKENS)
+            val = int(digits)
+            # The 积分 points counter is a long (≥6-digit) and/or 积分-labelled number —
+            # never the rating. Penalise per-token so a clean MR token isn't dragged down.
+            is_points = points_label or len(digits) >= 6 or val > _RATING_MAX
+            score = conf - (1.0 if is_points else 0.0)
+            if 1000 <= val <= 3500:        # typical MR band — a gentle nudge, not a gate
+                score += 0.25
+            candidates.append((val, conf, score))
+            # MR is always 4 digits; if points digits merged onto it ("16132"), recover the
+            # MR as the leading 4 (but never from the labelled 积分 counter itself).
+            if (kind or kind_hint) == "MR" and len(digits) > 4 and not points_label:
+                pref = int(digits[:4])
+                candidates.append((pref, conf, conf + (0.25 if 1000 <= pref <= 3500 else 0.0)))
+    if not candidates:
+        return None, kind, 0.0
+    best_value, best_conf, _ = max(candidates, key=lambda c: c[2])
+    return best_value, kind, best_conf
+
+
+def read_rating(
+    crop: np.ndarray, engine: OcrEngine, *, upscale: float = 3.0, kind_hint: str | None = None
+) -> tuple[int | None, str | None, float]:
+    img = preprocess(crop, upscale=upscale, binarize=True)
+    reads = engine.recognize(img)
+    return parse_rating(reads, kind_hint=kind_hint)
+
+
+def read_character(
+    crop: np.ndarray, engine: OcrEngine, *, upscale: float = 2.5
+) -> tuple[str, float]:
+    """Secondary signal: OCR the character label if shown as text."""
+    img = preprocess(crop, upscale=upscale, binarize=False)
+    return _best(engine.recognize(img))
+
+
+# --------------------------------------------------------------------------- single-frame
+
+
+def recognize_regions(
+    *,
+    name_crop: np.ndarray | None,
+    rating_crop: np.ndarray | None,
+    character_crop: np.ndarray | None,
+    engine: OcrEngine,
+    upscale: float = 2.5,
+    rating_kind_hint: str | None = None,
+) -> OcrResult:
+    """Read one frame's crops into an :class:`OcrResult`."""
+    res = OcrResult()
+    if name_crop is not None and name_crop.size:
+        res.name, res.name_confidence = read_name(name_crop, engine, upscale=upscale)
+        res.name = res.name or None
+        res.reads["name"] = res.name
+    if rating_crop is not None and rating_crop.size:
+        res.rating, res.rating_kind, res.rating_confidence = read_rating(
+            rating_crop, engine, kind_hint=rating_kind_hint
+        )
+        res.reads["rating"] = (res.rating, res.rating_kind)
+    if res.rating_kind is None:
+        res.rating_kind = rating_kind_hint
+    if character_crop is not None and character_crop.size:
+        ch, _conf = read_character(character_crop, engine, upscale=upscale)
+        res.character = ch or None
+        res.reads["character"] = res.character
+    return res
+
+
+# --------------------------------------------------------------------------- multi-frame
+
+
+class OcrAggregator:
+    """Accumulate reads across frames in the loading window; pick best-confidence per field.
+
+    Name: highest single-frame confidence. Rating: value with the greatest summed
+    confidence (a vote — robust to a single-frame digit slip). Character/kind: first
+    non-null, preferring higher confidence.
+    """
+
+    def __init__(self) -> None:
+        self._best_name: tuple[str, float] | None = None
+        self._rating_votes: dict[int, float] = {}
+        self._rating_kind: str | None = None
+        self._best_char: tuple[str, float] | None = None
+        self._frames = 0
+
+    def add(self, result: OcrResult) -> None:
+        self._frames += 1
+        if result.name and (self._best_name is None or result.name_confidence > self._best_name[1]):
+            self._best_name = (result.name, result.name_confidence)
+        if result.rating is not None:
+            self._rating_votes[result.rating] = (
+                self._rating_votes.get(result.rating, 0.0) + max(result.rating_confidence, 0.01)
+            )
+        if result.rating_kind and self._rating_kind is None:
+            self._rating_kind = result.rating_kind
+        if result.character and (
+            self._best_char is None or len(result.character) > len(self._best_char[0])
+        ):
+            self._best_char = (result.character, 0.0)
+
+    @property
+    def frames(self) -> int:
+        return self._frames
+
+    def best(self) -> OcrResult:
+        res = OcrResult(reads={"frames": self._frames})
+        if self._best_name:
+            res.name, res.name_confidence = self._best_name
+        if self._rating_votes:
+            rating = max(self._rating_votes, key=lambda v: self._rating_votes[v])
+            res.rating = rating
+            total = sum(self._rating_votes.values())
+            res.rating_confidence = self._rating_votes[rating] / total if total else 0.0
+        res.rating_kind = self._rating_kind
+        if self._best_char:
+            res.character = self._best_char[0]
+        return res
+
+
+# --------------------------------------------------------------------------- opponent pick
+
+
+def _name_similarity(a: str | None, b: str | None) -> float:
+    if not a or not b:
+        return 0.0
+    return difflib.SequenceMatcher(None, a.lower().strip(), b.lower().strip()).ratio()
+
+
+def pick_opponent(
+    sides: dict[str, OcrResult | None],
+    *,
+    your_name: str | None = None,
+    your_side: str = "auto",
+) -> tuple[str, OcrResult] | None:
+    """Choose which OCR'd side of the VS screen is the opponent.
+
+    ``sides`` maps a label ("left"/"right") to its :class:`OcrResult` (a value may be
+    ``None``). Strategy, in order:
+
+    1. If ``your_name`` is known, the opponent is the side whose name is *least* similar
+       to yours (the more-similar side is you).
+    2. Else if ``your_side`` is 'left'/'right' (which side **you** occupy), the opponent
+       is the other side.
+    3. Else (auto, no name): prefer the only side with a usable name; default to 'right'.
+
+    Returns ``(label, OcrResult)`` for the opponent, or ``None`` if nothing was read.
+    """
+    items = [(label, res) for label, res in sides.items() if res is not None]
+    if not items:
+        return None
+    if len(items) == 1:
+        return items[0]
+
+    if your_name:
+        me_label = max(items, key=lambda kv: _name_similarity(kv[1].name, your_name))[0]
+        for label, res in items:
+            if label != me_label:
+                return label, res
+
+    if your_side in ("left", "right"):
+        for label, res in items:
+            if label != your_side:
+                return label, res
+
+    named = [(label, res) for label, res in items if res.name]
+    if len(named) == 1:
+        return named[0]
+    by_label = dict(items)
+    if "right" in by_label:
+        return "right", by_label["right"]
+    return items[0]

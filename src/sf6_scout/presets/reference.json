@@ -1,0 +1,15 @@
+{
+  "_note": "NORMALIZED reading-area reference (fractions of screen width/height), derived from the OCR-verified 3840x2160 measurement. The scout scales these to whatever resolution the capture actually is, so it adapts to any 16:9 monitor with no per-resolution calibration. Verified by OCR at 3840x2160 / 2560x1440 / 1920x1080 / 1280x720 (downscaled). Assumes SF6's 16:9 UI fills the screen (no letterboxing) — non-16:9 (ultrawide/16:10) needs explicit calibration. Boxes target the PLAYER NAME (top line) and the 'M评分NNNN' rating. No anchor here (the live trigger template is resolution-specific; run `sf6-scout calibrate` to enable auto-trigger).",
+  "aspect": "16:9",
+  "rating_kind_hint": "MR",
+  "sides": {
+    "left": {
+      "name": [0.16536458, 0.83888889, 0.08854167, 0.02870370],
+      "rating": [0.00390625, 0.92222222, 0.06770833, 0.02685185]
+    },
+    "right": {
+      "name": [0.70703125, 0.83703704, 0.07812500, 0.03055556],
+      "rating": [0.87500000, 0.92222222, 0.06822917, 0.02685185]
+    }
+  }
+}
