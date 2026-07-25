@@ -304,8 +304,7 @@ class ScoutController(QObject):
         cached = self.db.get_cached(ocr.name, ocr.rating)
         if cached and cached.get("short_id") and cached.get("stats"):
             self.statusMessage.emit(f"re-encounter (cached): {ocr.name}")
-            self._display(cached["stats"], cached["short_id"],
-                          confirmed=(cached.get("resolution") or 0) >= CONFIRMED)
+            self._display(cached["stats"], cached["short_id"])
             return
 
         row_id = self.db.record_ocr(ocr.name, ocr.rating, ocr.rating_kind,
@@ -315,6 +314,12 @@ class ScoutController(QObject):
                 f"weak OCR (conf {ocr.confidence:.2f}) — deferring to poller"
             )
             return
+
+        # Feedback in seconds, not after resolve+fetch: pop the card immediately with
+        # the OCR identity ("opponent detected"); the stats land on the same card when
+        # the fetch completes ("data fetched").
+        self.cardReady.emit({"name": ocr.name, "rating": ocr.rating,
+                             "rating_kind": ocr.rating_kind, "_stage": "detected"})
 
         self._set_state("RESOLVING")
         try:
@@ -332,7 +337,7 @@ class ScoutController(QObject):
             return
         self.db.set_resolved(row_id, res.short_id, RESOLVED)
         self.statusMessage.emit(f"resolved {ocr.name!r} via {res.method} -> {res.short_id}")
-        self._fetch_and_display(row_id, res.short_id, confirmed=False)
+        self._fetch_and_display(row_id, res.short_id)
 
     @Slot()
     def on_screen_left(self) -> None:
@@ -357,22 +362,21 @@ class ScoutController(QObject):
         row = self.db.get_by_short_id(short_id)
         if row and row.get("stats"):
             self.db.set_resolved(row["id"], short_id, CONFIRMED)
-            self._display(row["stats"], short_id, confirmed=True)
+            self._display(row["stats"], short_id)
             self.historyChanged.emit()
             return
         row_id = row["id"] if row else self.db.create_for_short_id(short_id)
-        self._fetch_and_display(row_id, short_id, confirmed=True)
+        self._fetch_and_display(row_id, short_id)
 
     # ---- from ControlWindow (re-show a cached card) ----------------------
     @Slot(int)
     def on_reshow(self, row_id: int) -> None:
         row = self.db.get_row(row_id)
         if row and row.get("stats"):
-            self._display(row["stats"], row.get("short_id") or "",
-                          confirmed=(row.get("resolution") or 0) >= CONFIRMED)
+            self._display(row["stats"], row.get("short_id") or "")
 
     # ---- shared ----------------------------------------------------------
-    def _fetch_and_display(self, row_id: int, short_id: str, *, confirmed: bool) -> None:
+    def _fetch_and_display(self, row_id: int, short_id: str) -> None:
         self._set_state("FETCHING")
         try:
             card, raw = fetcher.fetch_scouting(self.session, short_id)
@@ -388,13 +392,13 @@ class ScoutController(QObject):
             return
         stats = card.to_overlay_dict()
         self.db.set_stats(row_id, stats, raw)
-        self._display(stats, short_id, confirmed=confirmed)
+        self._display(stats, short_id)
         self.historyChanged.emit()
 
-    def _display(self, stats: dict, short_id: str, *, confirmed: bool) -> None:
+    def _display(self, stats: dict, short_id: str) -> None:
         self._current_short_id = short_id or None
         payload = dict(stats)
-        payload["_confirmed"] = confirmed
+        payload["_stage"] = "fetched"
         self.cardReady.emit(payload)
         self._set_state("DISPLAYING")
 
@@ -532,7 +536,6 @@ class ScoutApp:
 
         # controller -> GUI  (all receivers are QObjects on the main thread => queued)
         self.controller.cardReady.connect(self.overlay.show_card)
-        self.controller.confirmed.connect(self.overlay.set_confirmed)
         self.controller.statusMessage.connect(self.control.set_status)
         self.controller.stateChanged.connect(self.control.set_status)
         self.controller.historyChanged.connect(self.control.refresh_history)
@@ -667,7 +670,7 @@ class ScoutApp:
     def _on_overlay_preview(self, on: bool) -> None:
         if on:
             card = dict(_SAMPLE_CARD)
-            card["_confirmed"] = True
+            card["_stage"] = "fetched"
             self.overlay.show_card(card)
         else:
             self.overlay.hide_card()

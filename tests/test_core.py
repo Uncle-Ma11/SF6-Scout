@@ -640,6 +640,51 @@ def test_compact_pure_helpers():
     assert not should_autohide(False, True)
 
 
+def test_overlay_stage_badge_replaces_confirmed():
+    pytest.importorskip("PySide6", reason="overlay is a Qt widget")
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+
+    from sf6_scout.overlay import OverlayWindow
+
+    _app = QApplication.instance() or QApplication([])  # noqa: F841 - lifetime
+    ov = OverlayWindow()
+    ov.setAttribute(Qt.WA_DontShowOnScreen, True)
+    # detection preview: identity only, badge 'opponent detected', body says fetching
+    ov.show_card({"name": "Edge_Case", "rating": 1500, "rating_kind": "MR",
+                  "_stage": "detected"})
+    assert ov._stage == "detected"
+    assert ("note", "fetching data…") in [(l[0], l[1]) for l in ov._lines()]
+    # fetched card (default stage): full body, no 'fetching' note
+    ov.show_card({"name": "Edge_Case", "rating": 1500, "rating_kind": "MR",
+                  "battle_stats": {"throw_count": 2.5}})
+    assert ov._stage == "fetched"
+    assert all(l[1] != "fetching data…" for l in ov._lines())
+    assert not hasattr(ov, "set_confirmed")  # the confirmed badge is gone for good
+    ov.hide_card()
+    ov.deleteLater()
+
+
+def test_controller_emits_detected_preview_before_resolve():
+    pytest.importorskip("PySide6", reason="controller is a QObject")
+    from PySide6.QtWidgets import QApplication
+
+    from sf6_scout.app import ScoutController
+
+    _app = QApplication.instance() or QApplication([])  # noqa: F841 - lifetime
+    db = _temp_db()
+    ctl = ScoutController(_FakeSession({}), db, Settings(_env_file=None))
+    cards: list[dict] = []
+    ctl.cardReady.connect(cards.append)
+    # strong OCR read, nothing cached, search finds nothing -> the preview card must
+    # still have fired the moment the opponent was detected
+    ctl.on_opponent_detected(OcrResult(name="Edge_Case", rating=1500, rating_kind="MR",
+                                       name_confidence=0.9))
+    assert cards and cards[0]["_stage"] == "detected"
+    assert cards[0]["name"] == "Edge_Case" and cards[0]["rating"] == 1500
+    db.close()
+
+
 def test_control_window_constructs_and_syncs_scouting():
     # Construction smoke: catches wiring to removed widgets (the old hide button);
     # ControlWindow is otherwise never instantiated by the suite.

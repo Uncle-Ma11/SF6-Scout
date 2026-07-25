@@ -65,7 +65,7 @@ class OverlayWindow(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self._card: dict | None = None
-        self._confirmed = False
+        self._stage = "fetched"  # 'detected' (identity only, fetch running) | 'fetched'
         self._selected: list[str] | None = None  # stat keys to show; None -> all
         self._alpha = 225                        # background alpha (set_opacity)
         self._corner = "TL"                      # TL | TR | BL | BR (set_corner)
@@ -92,19 +92,16 @@ class OverlayWindow(QWidget):
     # ---- public slots (main thread) --------------------------------------
     @Slot(dict)
     def show_card(self, card: dict) -> None:
+        """Show/refresh the card. ``card['_stage']`` drives the top-right pipeline
+        badge: 'detected' (identity from OCR, stats still fetching) or 'fetched'."""
         self._card = card
-        self._confirmed = bool(card.get("_confirmed"))
+        self._stage = card.get("_stage") or "fetched"
         self._manual = False  # a fresh detection re-shows and re-arms auto-hide
         self._relayout()
         self.show()
         self._apply_click_through()
         self.update()
         self._arm_auto_hide()
-
-    @Slot(bool)
-    def set_confirmed(self, confirmed: bool) -> None:
-        self._confirmed = confirmed
-        self.update()
 
     @Slot()
     def hide_card(self) -> None:
@@ -237,7 +234,10 @@ class OverlayWindow(QWidget):
                 lines.append(("row", label, _fmt_val(value)))
             lines.append(("note", "avg per match · last 100 games"))
         elif not c.get("battle_stats"):
-            lines.append(("warn", "no battle stats fetched"))
+            if self._stage == "detected":
+                lines.append(("note", "fetching data…"))
+            else:
+                lines.append(("warn", "no battle stats fetched"))
         else:
             lines.append(("note", "no stats selected — tick some in the control window"))
 
@@ -258,7 +258,7 @@ class OverlayWindow(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         rect = self.rect().adjusted(1, 1, -1, -1)
         p.setBrush(QColor(*_BG_RGB, self._alpha))
-        border = _WIN if self._confirmed else _BORDER
+        border = _WIN if self._stage == "fetched" else _BORDER
         p.setPen(QPen(border, 1.5))
         radius = self._sc(12)
         p.drawRoundedRect(rect, radius, radius)
@@ -273,10 +273,13 @@ class OverlayWindow(QWidget):
                 p.setFont(self._font(15, bold=True))
                 p.setPen(_TEXT)
                 p.drawText(x, y + self._sc(22), line[1])
-                if self._confirmed:
-                    p.setFont(self._font(8))
-                    p.setPen(_WIN)
-                    p.drawText(width - self._sc(70), y + self._sc(20), "confirmed")
+                # Pipeline badge, top-right: where this card is in its lifecycle.
+                fetched = self._stage == "fetched"
+                p.setFont(self._font(8))
+                p.setPen(_WIN if fetched else _HILITE)
+                p.drawText(QRect(x, y, width - pad - x, self._sc(22)),
+                           Qt.AlignRight | Qt.AlignVCenter,
+                           "data fetched" if fetched else "opponent detected")
             elif kind == "sub":
                 p.setFont(self._font(10))
                 p.setPen(_ACCENT)
