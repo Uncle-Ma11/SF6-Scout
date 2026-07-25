@@ -195,8 +195,10 @@ src/sf6_scout/
                 SETTINGS (player identity + capture specs -> .env)
   theme.py      Buckler's Boot Camp look — site-verified tokens, app-wide QSS
                 (Fusion), angled gold section headers
-  compact.py    in-game compact bar + game-foreground watcher: auto-collapses the
-                GUI to a ~260x36 translucent pill while SF6 is focused
+  tray.py       system-tray presence (WireGuard-style): the GUI hides to the tray —
+                icon menu = show / start / stop / overlay toggle / quit
+  compact.py    game-foreground watcher: auto-hides the GUI to the tray while SF6
+                is focused (restore is manual, via the tray icon)
   settings_store.py  .env write-back + validation + live-vs-restart classification
                 (Qt-free, unit-tested)
   settings_page.py   the SETTINGS tab form (emits changes; ScoutApp persists)

@@ -576,20 +576,70 @@ def test_overlay_scale_and_auto_hide():
     ov.deleteLater()
 
 
-# --------------------------------------------------------------------------- compact mode
+# --------------------------------------------------------------------------- tray / auto-hide
 def test_compact_pure_helpers():
     pytest.importorskip("PySide6", reason="compact helpers live beside the Qt widgets")
-    from sf6_scout.compact import should_collapse, title_matches
+    from sf6_scout.compact import should_autohide, title_matches
 
     assert title_matches("STREET FIGHTER 6", "Street Fighter 6")
     assert title_matches("Street Fighter 6  (DirectX 12)", "street fighter 6")
     assert not title_matches("Untitled - Notepad", "Street Fighter 6")
     assert not title_matches(None, "x") and not title_matches("x", "")
-    # collapse rule: game foreground AND (scouting OR pinned)
-    assert should_collapse(True, True, False)
-    assert should_collapse(True, False, True)
-    assert not should_collapse(True, False, False)
-    assert not should_collapse(False, True, True)
+    # auto-hide rule: game foreground AND a scout session running
+    assert should_autohide(True, True)
+    assert not should_autohide(True, False)
+    assert not should_autohide(False, True)
+
+
+def test_control_window_constructs_and_syncs_scouting():
+    # Construction smoke: catches wiring to removed widgets (the old hide button);
+    # ControlWindow is otherwise never instantiated by the suite.
+    pytest.importorskip("PySide6", reason="control window is a Qt widget")
+    from PySide6.QtWidgets import QApplication
+
+    from sf6_scout.control import ControlWindow
+
+    _app = QApplication.instance() or QApplication([])  # noqa: F841 - lifetime
+    db = _temp_db()
+    win = ControlWindow(db, Settings(_env_file=None))
+    assert win.hide_to_tray_on_close is False  # app opts in only when a tray exists
+    win.set_scouting(True)
+    assert not win._btn_start.isEnabled() and win._btn_stop.isEnabled()
+    win.set_scouting(False)
+    assert win._btn_start.isEnabled() and not win._btn_stop.isEnabled()
+    win.deleteLater()
+    db.close()
+
+
+def test_tray_tooltip_and_menu_state():
+    pytest.importorskip("PySide6", reason="tray is a Qt object")
+    from PySide6.QtWidgets import QApplication
+
+    from sf6_scout.tray import ScoutTray, tooltip_text
+
+    assert tooltip_text("IDLE", None) == "SF6 Live Scout — idle"
+    assert tooltip_text("RESOLVING", None) == "SF6 Live Scout — RESOLVING"
+    assert tooltip_text("IN-MATCH", "HUNG") == "SF6 Live Scout — vs HUNG (IN-MATCH)"
+
+    _app = QApplication.instance() or QApplication([])  # noqa: F841 - lifetime
+    tray = ScoutTray()
+    # start enabled / stop disabled at rest; flipped while scouting
+    assert tray._act_start.isEnabled() and not tray._act_stop.isEnabled()
+    tray.set_scouting(True)
+    assert not tray._act_start.isEnabled() and tray._act_stop.isEnabled()
+    # menu intents surface as signals (what app.py wires the lifecycle to)
+    fired: list[str] = []
+    tray.startRequested.connect(lambda: fired.append("start"))
+    tray.quitRequested.connect(lambda: fired.append("quit"))
+    tray._act_start.trigger()  # disabled while scouting — must NOT fire
+    tray.set_scouting(False)
+    tray._act_start.trigger()
+    tray._menu.actions()[-1].trigger()  # Quit is the last action
+    assert fired == ["start", "quit"]
+    tray.set_opponent({"name": "HUNG"})
+    tray.set_state("IN-MATCH")
+    assert "vs HUNG" in tray._icon.toolTip()
+    tray.hide()
 
 
 def test_data_route_url_preserves_query():

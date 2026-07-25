@@ -37,7 +37,8 @@ from PySide6.QtWidgets import QApplication
 
 from . import fetcher, poller, resolver, settings_store
 from .capture import AnchorMatcher, Regions, crop, make_capturer, resolve_regions
-from .compact import CompactBar, ForegroundWatcher, should_collapse
+from .compact import ForegroundWatcher, should_autohide
+from .tray import ScoutTray, make_app_icon
 from .config import Settings
 from .db import CONFIRMED, RESOLVED, Database
 from .log import get_logger
@@ -444,8 +445,10 @@ class ScoutApp:
         # System-wide Ctrl+Alt+O to dismiss/recall the card mid-match (Windows).
         self._hotkey = _OverlayHotkey(self.overlay.toggle_visible)
 
-        # In-game compact mode: the bar + the game-foreground watcher.
-        self.compact = CompactBar()
+        # Tray presence + the game-foreground watcher (GUI auto-hides while playing;
+        # only the overlay card stays in-game).
+        self.tray = ScoutTray()
+        self.control.setWindowIcon(make_app_icon())
         self.watcher = ForegroundWatcher(settings)
         self._scouting = False
         self._pending_capture_restart = False
@@ -508,14 +511,18 @@ class ScoutApp:
         self.control.reshowRequested.connect(self.controller.on_reshow)
         self.control.statSelectionChanged.connect(self.overlay.set_stat_selection)
 
-        # compact mode: controller state mirrors onto the bar; collapse/restore
-        self.controller.stateChanged.connect(self.compact.set_state)
-        self.controller.cardReady.connect(self.compact.set_opponent)
-        self.controller.confirmed.connect(self.compact.set_confirmed)
+        # tray: controller state mirrors into the tooltip; GUI hides while playing
+        self.controller.stateChanged.connect(self.tray.set_state)
+        self.controller.cardReady.connect(self.tray.set_opponent)
         self.capture.finished.connect(self._on_capture_finished)
         self.watcher.gameForeground.connect(self._on_game_foreground)
-        self.control.compactRequested.connect(self._collapse)
-        self.compact.restoreRequested.connect(self._restore)
+        self.control.hideRequested.connect(self._hide_to_tray)
+        self.control.quitRequested.connect(self._quit)
+        self.tray.showRequested.connect(self._restore)
+        self.tray.startRequested.connect(self._on_start)
+        self.tray.stopRequested.connect(self._on_stop)
+        self.tray.toggleOverlayRequested.connect(self.overlay.toggle_visible)
+        self.tray.quitRequested.connect(self._quit)
 
         # overlay appearance + preview
         self.control.overlayOpacityChanged.connect(self._on_overlay_opacity)
@@ -537,6 +544,16 @@ class ScoutApp:
             qapp.installNativeEventFilter(self._hotkey)
             log.info("overlay toggle hotkey active: Ctrl+Alt+O")
 
+        # Tray icon: while it exists, closing the window hides the app instead of
+        # quitting (quit lives in the tray menu), WireGuard-style.
+        if self.tray.available:
+            self.tray.show()
+            self.control.hide_to_tray_on_close = True
+            if qapp is not None:
+                qapp.setQuitOnLastWindowClosed(False)
+        else:  # pragma: no cover - no tray on this desktop
+            log.warning("system tray unavailable — closing the window quits the app")
+
         self._ctrl_thread.start()
         self._cap_thread.start()
         self._poll_thread.start()
@@ -546,31 +563,39 @@ class ScoutApp:
         # Kick off both worker loops via queued invocation onto their threads.
         # The poller resolves your_id itself (via whoami) at loop start if it's unset.
         self._scouting = True
+        self.tray.set_scouting(True)
+        self.control.set_scouting(True)
         QMetaObject.invokeMethod(self.capture, "start_loop", Qt.QueuedConnection)
         QMetaObject.invokeMethod(self.pollerw, "start_loop", Qt.QueuedConnection)
         self.control.set_status("started")
 
     def _on_stop(self) -> None:
         self._scouting = False
+        self.tray.set_scouting(False)
+        self.control.set_scouting(False)
         self._pending_capture_restart = False
         self.capture.request_stop()
         self.pollerw.request_stop()
         self.control.set_status("stopped")
 
-    # ---- compact mode (main thread) ---------------------------------------
+    # ---- tray / auto-hide (main thread) ------------------------------------
     def _on_game_foreground(self, foreground: bool) -> None:
-        if should_collapse(foreground, self._scouting, self.compact.pinned):
-            self._collapse()
+        if should_autohide(foreground, self._scouting):
+            self._hide_to_tray()
 
-    def _collapse(self) -> None:
-        self.control.showMinimized()
-        self.compact.show()
+    def _hide_to_tray(self) -> None:
+        self.control.hide()
+        self.tray.notify_hidden()
 
     def _restore(self) -> None:
-        self.compact.hide()
         self.control.showNormal()
         self.control.raise_()
         self.control.activateWindow()
+
+    def _quit(self) -> None:
+        qapp = QApplication.instance()
+        if qapp is not None:
+            qapp.quit()
 
     # ---- overlay appearance (main thread) ---------------------------------
     def _on_overlay_opacity(self, opacity: float) -> None:
@@ -731,7 +756,7 @@ class ScoutApp:
         if qapp is not None:
             qapp.removeNativeEventFilter(self._hotkey)
         self._hotkey.unregister()
-        self.compact.close()
+        self.tray.hide()
         self.capture.request_stop()
         self.pollerw.request_stop()
         for t in (self._cap_thread, self._poll_thread, self._ctrl_thread):

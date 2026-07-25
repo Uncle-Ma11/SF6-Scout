@@ -178,6 +178,11 @@ QGroupBox::indicator:checked {{ background: {GOLD}; border-color: {GOLD_DEEP}; }
 QSplitter::handle {{ background: {BORDER_DARK}; }}
 QSplitter::handle:vertical {{ height: 3px; }}
 QToolTip {{ background: {BG_ELEV}; color: {TEXT}; border: 1px solid {GOLD_DIM}; }}
+QMenu {{ background: {BG_PANEL}; color: {TEXT}; border: 1px solid {GOLD_DIM}; padding: 4px 0; }}
+QMenu::item {{ padding: 5px 26px 5px 14px; background: transparent; }}
+QMenu::item:selected {{ background: #212009; color: {GOLD_LIGHT}; }}
+QMenu::item:disabled {{ color: {MUTED}; }}
+QMenu::separator {{ height: 1px; background: {BORDER_DARK}; margin: 4px 8px; }}
 QSlider::groove:horizontal {{ height: 4px; background: #3a3520; border-radius: 2px; }}
 QSlider::handle:horizontal {{
     width: 12px; margin: -5px 0; border-radius: 6px;

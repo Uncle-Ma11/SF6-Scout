@@ -1,7 +1,8 @@
 """Boot Camp window (PySide6) — everything that isn't the in-game glance.
 
 Buckler-styled tabbed main window:
-  SCOUT    — Auth / Calibrate / Start / Stop / Compact, live status, session history
+  SCOUT    — Auth / Calibrate / Start / Stop, live status, session history
+             (the close button offers hide-to-tray vs quit when a tray exists)
              (double-click to re-show a card), log view.
   OVERLAY  — which behavioural battle stats the overlay card shows (persisted to
              ``data/overlay_stats.json``; changes re-render the live card instantly),
@@ -27,6 +28,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -77,7 +79,8 @@ class ControlWindow(QMainWindow):
     calibrateRequested = Signal()
     reshowRequested = Signal(int)          # opponent row id
     statSelectionChanged = Signal(list)    # selected behavioural-stat keys
-    compactRequested = Signal()            # collapse to the in-game bar
+    hideRequested = Signal()               # hide the window to the system tray
+    quitRequested = Signal()               # quit chosen from the close dialog
     overlayOpacityChanged = Signal(float)  # 0.5–1.0 (live while dragging)
     overlayCornerChanged = Signal(str)     # TL | TR | BL | BR
     overlayPreviewToggled = Signal(bool)
@@ -90,6 +93,9 @@ class ControlWindow(QMainWindow):
         self._settings = settings
         self._stat_boxes: list[QCheckBox] = []
         self.settings_page: SettingsPage | None = None
+        # Set by the app when a system tray is available: the close button then hides
+        # to the tray instead of quitting (quit lives in the tray menu).
+        self.hide_to_tray_on_close = False
         self.setWindowTitle("SF6 Live Scout — Boot Camp")
 
         self._tabs = QTabWidget()
@@ -115,13 +121,10 @@ class ControlWindow(QMainWindow):
         self._btn_start.setProperty("primary", True)
         self._btn_stop = QPushButton("Stop")
         self._btn_stop.setEnabled(False)
-        self._btn_compact = QPushButton("Compact ▾")
-        self._btn_compact.setToolTip("Collapse to the in-game bar now")
         self._btn_auth.clicked.connect(self.authRequested)
         self._btn_cal.clicked.connect(self.calibrateRequested)
         self._btn_start.clicked.connect(self._on_start_clicked)
         self._btn_stop.clicked.connect(self._on_stop_clicked)
-        self._btn_compact.clicked.connect(self.compactRequested)
 
         self._status = QLabel("idle")
         self._status.setProperty("muted", True)
@@ -139,7 +142,6 @@ class ControlWindow(QMainWindow):
         for b in (self._btn_auth, self._btn_cal, self._btn_start, self._btn_stop):
             top.addWidget(b)
         top.addStretch(1)
-        top.addWidget(self._btn_compact)
 
         split = QSplitter(Qt.Vertical)
         hist_box = QWidget()
@@ -236,8 +238,7 @@ class ControlWindow(QMainWindow):
         self._autohide_spin.setMinimumWidth(92)
         self._autohide_spin.setToolTip(
             "Seconds before the card hides itself after it appears — use the ▲ ▼ arrows. "
-            "The compact bar stays and Ctrl+Alt+O recalls it; 'keep' leaves it up until "
-            "the next opponent.")
+            "Ctrl+Alt+O recalls it any time; 'keep' leaves it up until the next opponent.")
         self._autohide_spin.valueChanged.connect(self.overlayAutoHideChanged)
 
         row2 = QHBoxLayout()
@@ -321,21 +322,49 @@ class ControlWindow(QMainWindow):
         qs = QSettings(*_QSETTINGS)
         qs.setValue("main/geometry", self.saveGeometry())
         qs.setValue("main/tab", self._tabs.currentIndex())
+        if self.hide_to_tray_on_close:
+            event.ignore()
+            choice = self._ask_hide_or_quit()
+            if choice == "hide":
+                self.hide()
+                self.hideRequested.emit()  # lets the app show the one-time tray balloon
+            elif choice == "quit":
+                self.quitRequested.emit()
+            return  # Esc / dialog closed: stay open
         super().closeEvent(event)
+
+    def _ask_hide_or_quit(self) -> str:
+        """Close-button dialog: keep scouting from the tray, or quit? -> 'hide' | 'quit' | ''."""
+        box = QMessageBox(self)
+        box.setWindowTitle("SF6 Live Scout")
+        box.setIcon(QMessageBox.Question)
+        box.setText("Keep the scout running in the system tray, or quit?")
+        box.setInformativeText("Hidden, scouting continues and the in-game overlay "
+                               "stays; the tray icon brings this window back.")
+        hide_btn = box.addButton("Hide to tray", QMessageBox.AcceptRole)
+        quit_btn = box.addButton("Quit", QMessageBox.DestructiveRole)
+        box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(hide_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        return "hide" if clicked is hide_btn else "quit" if clicked is quit_btn else ""
 
     # ---- logging bridge ---------------------------------------------------
     def attach_log_bridge(self, bridge: QtLogBridge) -> None:
         bridge.message.connect(self._log.appendPlainText)
 
     # ---- button intents ---------------------------------------------------
+    def set_scouting(self, scouting: bool) -> None:
+        """Sync START/Stop enablement — scouting can also start/stop from the tray."""
+        self._btn_start.setEnabled(not scouting)
+        self._btn_stop.setEnabled(scouting)
+
     def _on_start_clicked(self) -> None:
-        self._btn_start.setEnabled(False)
-        self._btn_stop.setEnabled(True)
+        self.set_scouting(True)
         self.startRequested.emit()
 
     def _on_stop_clicked(self) -> None:
-        self._btn_stop.setEnabled(False)
-        self._btn_start.setEnabled(True)
+        self.set_scouting(False)
         self.stopRequested.emit()
 
     def _on_history_dblclick(self, item: QListWidgetItem) -> None:
