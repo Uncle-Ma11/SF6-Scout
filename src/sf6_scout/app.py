@@ -18,6 +18,7 @@ State machine (plan §5):
 
 from __future__ import annotations
 
+import shutil
 import sys
 import threading
 import time
@@ -36,7 +37,14 @@ from PySide6.QtCore import (
 from PySide6.QtWidgets import QApplication
 
 from . import fetcher, poller, resolver, settings_store
-from .capture import AnchorMatcher, Regions, crop, make_capturer, resolve_regions
+from .capture import (
+    AnchorMatcher,
+    Regions,
+    crop,
+    imwrite_unicode,
+    make_capturer,
+    resolve_regions,
+)
 from .compact import ForegroundWatcher, should_autohide
 from .tray import ScoutTray, make_app_icon
 from .config import Settings
@@ -174,6 +182,8 @@ class CaptureWorker(QObject):
             frame = nxt
 
         reads = {label: agg.best() for label, agg in aggs.items()}
+        if self.settings.debug_save_detections:
+            self._dump_detection(frame, regions, reads)
         picked = pick_opponent(
             reads,
             your_name=self.settings.your_fighter_name,
@@ -187,6 +197,34 @@ class CaptureWorker(QObject):
                  label, best.name, best.rating_kind or "", best.rating, best.confidence,
                  {k: (v.name, v.rating) for k, v in reads.items()})
         self.opponentDetected.emit(best)
+
+    _DEBUG_KEEP = 12  # detection dumps retained under data/debug
+
+    def _dump_detection(self, frame, regions: Regions, reads: dict) -> None:
+        """Save the frame + crops + reads for offline diagnosis of OCR edge cases.
+
+        A confidently-wrong read is invisible in the moment (the resolver just comes
+        up empty); the dump turns the next report into a reproducible case. Newest
+        ``_DEBUG_KEEP`` detections are kept, best-effort, never fatal."""
+        try:
+            root = self.settings.data_dir / "debug"
+            d = root / time.strftime("%Y%m%d-%H%M%S")
+            d.mkdir(parents=True, exist_ok=True)
+            imwrite_unicode(d / "frame.jpg", frame)
+            for label, side in regions.sides:
+                imwrite_unicode(d / f"{label}-name.png", crop(frame, side.name))
+                imwrite_unicode(d / f"{label}-rating.png", crop(frame, side.rating))
+            lines = [
+                f"{k}: name={v.name!r} conf={v.name_confidence:.2f} "
+                f"rating={v.rating_kind or ''}{v.rating}"
+                if v else f"{k}: <no read>"
+                for k, v in reads.items()
+            ]
+            (d / "reads.txt").write_text("\n".join(lines), encoding="utf-8")
+            for old in sorted(p for p in root.iterdir() if p.is_dir())[:-self._DEBUG_KEEP]:
+                shutil.rmtree(old, ignore_errors=True)
+        except Exception as e:  # noqa: BLE001 - diagnostics must never break scouting
+            log.debug("detection debug dump failed: %s", e)
 
 
 # =============================================================================

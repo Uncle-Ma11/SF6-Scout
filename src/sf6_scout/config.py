@@ -81,6 +81,9 @@ class Settings(BaseSettings):
     anchor_match_threshold: float = Field(default=0.80, ge=0.0, le=1.0)
     # How many frames to OCR across the loading window before picking best-confidence.
     capture_frames_per_detection: int = Field(default=6, ge=1, le=30)
+    # Save each detection (frame + crops + reads) under data/debug/ — newest 12 kept.
+    # Confidently-wrong OCR is invisible live; a dump makes the edge case reproducible.
+    debug_save_detections: bool = True
 
     # --- browser / session -------------------------------------------------
     # Buckler's WAF 403-blocks ALL headless Chromium (verified 2026-07-18), so the

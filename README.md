@@ -155,6 +155,15 @@ throw) and centralised constants. Confirm each in a logged-in **headed** browser
   invisible automatically (`SF6_HIDE_BROWSER`, default on): launched off-screen, no
   taskbar/Alt-Tab entry, parked minimized, auto-revealed only for manual login
   (CAPTCHA/2FA). Set `SF6_HIDE_BROWSER=false` to watch it while debugging.
+- **Edge-glyph damage on the name crop** (live 2026-07-24): the crop used to cut at the
+  text baseline, so a baseline-hanging `_` could vanish (`MiR_BlitZKrieG` →
+  `MiRBlitZKrieG` at conf 1.0) — fixed by extending the name boxes 18px down (0/40
+  regressions on the raw-capture corpus; the club line is ~38px below, still clear).
+  The LAST glyph can also clip mid-character at the fixed right edge (`…KrieG` →
+  `…KrieC`); that plus any remaining slips are absorbed in `resolver.py`: a search
+  retry ladder (`candidate_queries`) + separator-insensitive fuzzy candidate matching
+  (`_name_hit`, edit distance ≤2, MR/LP-gated). Detections are dumped to `data/debug/`
+  (`SF6_DEBUG_SAVE_DETECTIONS`) so the next edge case is reproducible offline.
 - **Long names overflow the name crop** (~13 chars at the fixed banner width): e.g.
   `Thinkspaghetti` OCRs as `Thinkspaghett`. Harmless in practice — the search endpoint's
   substring match + MR disambiguation resolved 9/9 including these (don't widen the
