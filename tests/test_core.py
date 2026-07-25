@@ -409,6 +409,53 @@ def test_resolver_defers_when_no_candidates():
     assert not res.ok and res.method == "none"
 
 
+def test_candidate_queries_ladder():
+    qs = resolver.candidate_queries("MiRBlitZKrieC")
+    assert qs[0] == "MiRBlitZKrieC"          # full read always first
+    assert qs[1] == "MiRBlitZKrie"           # tail glyph may be edge-clipped
+    assert "litZKrie" in qs and "iRBlitZK" in qs  # windows dodging either end
+    assert all(len(q) >= 4 for q in qs)
+    assert resolver.candidate_queries("HUNG") == ["HUNG"]  # never under the 4-char minimum
+    short = resolver.candidate_queries("ABCDE")
+    assert short == ["ABCDE", "ABCD"] and len(short) == len(set(short))
+
+
+def test_name_hit_fuzzy():
+    hit = resolver._name_hit
+    assert hit("MiR_BlitZKrieG", "MiRBlitZKrieG")   # dropped separator
+    assert hit("MiR_BlitZKrieG", "MiRBlitZKrieC")   # dropped '_' AND clipped G→C
+    assert hit("Thinkspaghetti", "Thinkspaghett")   # tail truncation (containment)
+    assert hit("HUNG", "HUNG")
+    assert not hit("HANG", "HUNG")                  # short names get zero fuzz
+    assert not hit("SomebodyElse", "MiRBlitZKrieC")
+    assert not hit(None, "x") and not hit("x", None)
+
+
+def test_resolver_retry_ladder_recovers_damaged_name():
+    # Full damaged read finds nothing server-side (damage is inside the substring);
+    # the tail-trimmed retry matches, and the fuzzy hit + MR gate pick the player.
+    empty = {"fighter_banner_list": []}
+    hit = {"fighter_banner_list": [
+        {"short_id": "MIR", "fighter_id": "MiR_BlitZKrieG", "master_rating": 1497}]}
+    sess = _FakeSession({"fighter_id=MiRBlitZKrieC": empty, "litZKrie": hit})
+    res = resolver.resolve(
+        sess, OcrResult(name="MiRBlitZKrieC", rating=1504, rating_kind="MR",
+                        name_confidence=1.0), Settings(rating_match_tolerance=25))
+    assert res.ok and res.short_id == "MIR" and res.method == "rating-match"
+
+
+def test_resolver_window_query_is_strict_on_names():
+    # A retry-window query must never latch onto a stranger the window happens to match.
+    empty = {"fighter_banner_list": []}
+    stranger = {"fighter_banner_list": [
+        {"short_id": "NOPE", "fighter_id": "TotallyDifferent", "master_rating": 1500}]}
+    sess = _FakeSession({"fighter_id=MiRBlitZKrieC": empty, "litZKrie": stranger})
+    res = resolver.resolve(
+        sess, OcrResult(name="MiRBlitZKrieC", rating=1504, rating_kind="MR",
+                        name_confidence=1.0), Settings(rating_match_tolerance=25))
+    assert not res.ok
+
+
 def test_resolver_parses_live_search_schema():
     # The confirmed live fighter_banner_list node shape: identity nested under
     # personal_info, ratings under favorite_character_league_info, and a decoy

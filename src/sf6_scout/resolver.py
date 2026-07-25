@@ -9,6 +9,14 @@ The search endpoint is CONFIRMED live (see the constants below): the results car
 MR and LP per candidate, so the banner-expansion fallback is normally idle — it remains
 for schema drift. The name search is a substring match server-side, which also absorbs
 tail-truncated OCR names (long names overflow the fixed-width VS-screen crop).
+
+OCR damage tolerance (added after a live miss, 2026-07-24: ``MiR_BlitZKrieG`` read as
+``MiRBlitZKrieC`` at conf 1.0 — dropped ``_`` + edge-clipped G): a substring search
+fails when the damage sits *inside* the query, so ``resolve`` walks a small query
+ladder (full read → read minus the suspect tail glyph → an inner window that dodges
+either end) and accepts candidates by a separator-insensitive fuzzy match
+(``_name_hit``) instead of exact equality. Wrong-player risk stays gated by the
+MR/LP tolerance and, for retry queries, by requiring the fuzzy name hit.
 """
 
 from __future__ import annotations
@@ -20,7 +28,8 @@ from .config import Settings
 from .fetcher import profile_url
 from .log import get_logger
 from .ocr import OcrResult
-from .session import BUCKLER_BASE, BrowserSession
+from .ratelimit import CircuitOpenError
+from .session import BUCKLER_BASE, BrowserSession, SessionExpiredError
 
 log = get_logger("resolver")
 
@@ -122,38 +131,125 @@ def _expand_missing_ratings(session: BrowserSession, candidates: list[Candidate]
             log.debug("banner expand failed for %s: %s", c.short_id, e)
 
 
-def _name_matches(a: str | None, b: str | None) -> bool:
-    if not a or not b:
+# Separator glyphs OCR most often drops or mangles (baseline-hanging / thin marks).
+_SEPARATORS = "_-.· "
+
+
+def _normalize_name(s: str) -> str:
+    return "".join(ch for ch in s.casefold() if ch not in _SEPARATORS)
+
+
+def edit_distance(a: str, b: str, cap: int = 2) -> int:
+    """Levenshtein distance with an early exit: returns ``cap + 1`` once it exceeds cap."""
+    if abs(len(a) - len(b)) > cap:
+        return cap + 1
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        row_min = cur[0]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[-1] + 1, prev[j - 1] + (ca != cb)))
+            row_min = min(row_min, cur[-1])
+        if row_min > cap:
+            return cap + 1
+        prev = cur
+    return prev[-1]
+
+
+def _name_hit(candidate: str | None, ocr_name: str | None) -> bool:
+    """Does a search candidate's name plausibly BE the OCR'd name?
+
+    Separator-insensitive (``MiR_BlitZKrieG`` ≡ ``MiRBlitZKrieG``), absorbs tail
+    truncation via containment, and allows a small edit distance for clipped glyphs
+    (G→C). Short names get no fuzz — one wrong char on a 4-char name is a different
+    player; the MR/LP gate downstream is the second lock either way.
+    """
+    if not candidate or not ocr_name:
         return False
-    return a.strip().casefold() == b.strip().casefold()
+    ca, ob = _normalize_name(candidate), _normalize_name(ocr_name)
+    if not ca or not ob:
+        return False
+    if ca == ob or ob in ca or ca in ob:
+        return True
+    shorter = min(len(ca), len(ob))
+    limit = 0 if shorter < 6 else 1 if shorter < 12 else 2
+    return limit > 0 and edit_distance(ca, ob, cap=limit) <= limit
+
+
+def candidate_queries(name: str) -> list[str]:
+    """Ordered search-query ladder for a possibly-damaged OCR name.
+
+    The fixed-width VS-screen crop damages glyph *edges*: the last character can lose
+    its right side (G reads as C) and thin separators can be mangled. A server-side
+    substring search only misses when the damage sits inside the query, so after the
+    full read we retry with substrings that dodge it: the read minus the suspect tail
+    glyph, then an 8-char tail window and head window (each skipping the outermost
+    char on its far side). Everything under the 4-char search minimum is dropped.
+    """
+    raw = [name, name[:-1]]
+    if len(name) >= 10:
+        raw.append(name[-9:-1])
+        raw.append(name[1:9])
+    out: list[str] = []
+    for q in (x.strip() for x in raw):
+        if len(q) >= 4 and q not in out:
+            out.append(q)
+    return out
 
 
 def resolve(session: BrowserSession, ocr: OcrResult, settings: Settings) -> Resolution:
-    """Resolve an OCR result to a short_id. Returns an unresolved Resolution on failure."""
+    """Resolve an OCR result to a short_id. Returns an unresolved Resolution on failure.
+
+    Walks the ``candidate_queries`` ladder; retry queries (anything but the full read)
+    require a fuzzy name hit so a broad window can never latch onto a stranger.
+    """
     if not ocr.name:
         return Resolution(method="none")
+    best = Resolution(method="none")
+    queries = candidate_queries(ocr.name)
+    for i, query in enumerate(queries):
+        try:
+            res = _resolve_query(session, ocr, settings, query, strict=i > 0)
+        except (SessionExpiredError, CircuitOpenError):
+            raise  # the app reports these distinctly — never retry into them
+        except Exception as e:  # noqa: BLE001
+            log.warning("search failed for %r: %s", query, e)
+            break  # network trouble; further queries would only pile on
+        if res.ok:
+            if i:
+                log.info("resolved %r via retry query %r", ocr.name, query)
+            return res
+        if res.candidate_count > best.candidate_count:
+            best = res
+    log.info("unresolved %r (%d quer%s, best %d candidates) — deferring to poller",
+             ocr.name, len(queries), "y" if len(queries) == 1 else "ies",
+             best.candidate_count)
+    return best
 
+
+def _resolve_query(session: BrowserSession, ocr: OcrResult, settings: Settings,
+                   query: str, *, strict: bool) -> Resolution:
+    """One search + disambiguation pass. ``strict`` = only fuzzy name hits count."""
     # Bias the search by rating band when we have one (narrows candidates server-side).
     band = settings.rating_match_tolerance * 4
     lo = hi = None
     if ocr.rating is not None and ocr.rating_kind == "LP":
         lo, hi = max(0, ocr.rating - band), ocr.rating + band
 
-    url = build_search_url(ocr.name, character=ocr.character, league_min=lo, league_max=hi)
-    try:
-        props = session.get_page_props(url)
-    except Exception as e:  # noqa: BLE001
-        log.warning("search failed for %r: %s", ocr.name, e)
-        return Resolution(method="none")
+    url = build_search_url(query, character=ocr.character, league_min=lo, league_max=hi)
+    props = session.get_page_props(url)
 
     candidates = _extract_candidates(props)
     res = Resolution(candidate_count=len(candidates))
     if not candidates:
-        log.info("no candidates for %r — deferring to poller", ocr.name)
         return res
 
-    # Prefer exact name matches; if the search is fuzzy, this trims the field.
-    named = [c for c in candidates if _name_matches(c.name, ocr.name)] or candidates
+    # Fuzzy name hits trim the field; the full-read query keeps the old behaviour of
+    # falling back to all candidates (the server matched them for a reason).
+    hits = [c for c in candidates if _name_hit(c.name, ocr.name)]
+    named = hits or ([] if strict else candidates)
+    if not named:
+        return res
 
     if len(named) == 1 and ocr.rating is None:
         c = named[0]
@@ -188,6 +284,6 @@ def resolve(session: BrowserSession, ocr: OcrResult, settings: Settings) -> Reso
         return Resolution(short_id=c.short_id, method="single", candidate=c,
                           candidate_count=len(candidates))
 
-    log.info("ambiguous (%d candidates, %d name matches) for %r — deferring to poller",
-             len(candidates), len(named), ocr.name)
+    log.debug("ambiguous (%d candidates, %d name hits) for query %r",
+              len(candidates), len(named), query)
     return res
