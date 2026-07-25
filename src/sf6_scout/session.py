@@ -17,9 +17,11 @@ from __future__ import annotations
 import json
 import queue
 import threading
+import time
 from concurrent.futures import Future
 from typing import Any, Callable
 
+from . import winctl
 from .config import Settings
 from .log import get_logger
 from .ratelimit import RateLimiter
@@ -37,6 +39,32 @@ _DEFAULT_TIMEOUT_MS = 20_000
 # The session cookie Buckler's sets on a successful login (the reliable "am I logged in"
 # signal — the home page loads fine when logged out, so a URL check is a false positive).
 _AUTH_COOKIE = "buckler_id"
+
+# Stamped into the page title at startup so winctl can find OUR native window — the
+# Chromium window class alone would also match the user's own Chrome/Edge windows.
+_WINDOW_TITLE_SENTINEL = "sf6-scout-browser"
+
+_HIDDEN_WINDOW_ARGS = [
+    # Born far off-screen so there is no on-screen flash before winctl parks it
+    # (minimized windows classically live at -32000; the virtual desktop caps at ±32767).
+    "--window-position=-32000,-32000",
+    # A parked window is "occluded"/"backgrounded"; stock Chromium then throttles its
+    # timers and rendering, which would slow the very page loads we depend on.
+    "--disable-backgrounding-occluded-windows",
+    "--disable-background-timer-throttling",
+    "--disable-renderer-backgrounding",
+]
+
+
+def chromium_launch_args(headless: bool, hide_browser: bool) -> list[str]:
+    args = [
+        "--disable-blink-features=AutomationControlled",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    if hide_browser and not headless:
+        args += _HIDDEN_WINDOW_ARGS
+    return args
 
 
 class SessionExpiredError(RuntimeError):
@@ -63,6 +91,7 @@ class BrowserSession:
         self._startup_error: BaseException | None = None
         self._context = None  # playwright BrowserContext (set on the browser thread)
         self._page = None
+        self._hidden_hwnds: list[int] = []  # native windows parked by _hide_browser_window
         self.last_build_id: str | None = None
 
     # ---- lifecycle --------------------------------------------------------
@@ -97,15 +126,12 @@ class BrowserSession:
                     headless=self.headless,
                     viewport={"width": 1280, "height": 900},
                     locale="en-US",
-                    args=[
-                        "--disable-blink-features=AutomationControlled",
-                        "--no-first-run",
-                        "--no-default-browser-check",
-                    ],
+                    args=chromium_launch_args(self.headless, self.settings.hide_browser),
                 )
                 self._context.set_default_timeout(_DEFAULT_TIMEOUT_MS)
                 self._maybe_apply_stealth(self._context)  # context-level: covers all pages
                 self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
+                self._hide_browser_window()
             except BaseException as e:  # noqa: BLE001
                 self._startup_error = e
                 self._ready.set()
@@ -143,6 +169,41 @@ class BrowserSession:
             log.info("applied playwright-stealth")
         except Exception as e:  # noqa: BLE001 - stealth is best-effort/optional
             log.warning("playwright-stealth not applied (%s)", e)
+
+    # ---- window hiding (browser thread; Windows-only, best-effort) --------
+    def _hide_browser_window(self) -> None:
+        """Park the headed window out of the user's sight (see winctl).
+
+        The window is already off-screen from ``--window-position``; this pass removes
+        the taskbar button / Alt-Tab entry and minimizes it. Never raises — the worst
+        outcome is a visible window.
+        """
+        if self.headless or not self.settings.hide_browser or not winctl.IS_WINDOWS:
+            return
+        try:
+            self._page.evaluate(f"document.title = {_WINDOW_TITLE_SENTINEL!r}")
+            hwnds: list[int] = []
+            for _ in range(10):  # the native title updates a beat after evaluate
+                hwnds = winctl.find_windows(_WINDOW_TITLE_SENTINEL)
+                if hwnds:
+                    break
+                time.sleep(0.2)
+            self._hidden_hwnds = [h for h in hwnds if winctl.hide_window(h)]
+            if self._hidden_hwnds:
+                log.info("browser window hidden (off-screen, no taskbar entry)")
+            else:
+                log.warning("could not find the browser window to hide — it may be visible")
+        except Exception as e:  # noqa: BLE001 - cosmetic feature, never fatal
+            log.warning("browser window hiding failed (%s)", e)
+
+    def _reveal_browser_window(self) -> None:
+        """Bring the parked window on-screen for a human step (login / CAPTCHA / 2FA)."""
+        if any(winctl.reveal_window(h) for h in self._hidden_hwnds):
+            log.info("browser window revealed for login")
+
+    def _rehide_browser_window(self) -> None:
+        if any(winctl.hide_window(h) for h in self._hidden_hwnds):
+            log.info("browser window re-hidden")
 
     # ---- job submission ---------------------------------------------------
     def _submit(self, fn: Callable[[], Any], timeout: float = 90.0) -> Any:
@@ -361,11 +422,15 @@ class BrowserSession:
 
     def _interactive_login(self, timeout_s: float) -> bool:
         log.info("opening login page — complete the Capcom ID login in the browser window…")
-        self._page.goto(LOGIN_START, wait_until="domcontentloaded")
-        if self._await_auth_cookie(timeout_s):
-            return True
-        log.error("interactive login timed out")
-        return False
+        self._reveal_browser_window()
+        try:
+            self._page.goto(LOGIN_START, wait_until="domcontentloaded")
+            if self._await_auth_cookie(timeout_s):
+                return True
+            log.error("interactive login timed out")
+            return False
+        finally:
+            self._rehide_browser_window()
 
     def _credential_login(self, wait_s: float = 180.0) -> bool:
         """Capcom ID login pre-filled from the saved email/password (plan §8).
@@ -382,24 +447,30 @@ class BrowserSession:
         if not (email and password):
             raise SessionExpiredError("credential login requires SF6_CAPCOM_EMAIL/PASSWORD")
         page = self._page
-        page.goto(LOGIN_START, wait_until="domcontentloaded")
+        # Revealed for the whole attempt: a CAPTCHA/2FA can appear at any point after
+        # submit with no detectable event, and the user just clicked "Log in" anyway.
+        self._reveal_browser_window()
         try:
-            page.fill('input[name="email"]', email)
-            page.fill('input[name="password"]', password)
-            page.click('button[type="submit"], input[type="submit"]')
-        except Exception as e:  # noqa: BLE001 - form markup varies; user can finish by hand
-            log.warning("could not auto-fill the login form (%s) — finish it in the window", e)
-        # Age-gate, only if shown.
-        try:
-            page.wait_for_selector("#country", timeout=4000)
-            page.select_option("#country", index=1)
-            page.select_option("#birthYear", "1990")
-            page.select_option("#birthMonth", "1")
-            page.select_option("#birthDay", "1")
-            page.click('button[type="submit"], input[type="submit"]')
-        except Exception:  # noqa: BLE001 - no age gate this time
-            pass
-        ok = self._await_auth_cookie(wait_s)
+            page.goto(LOGIN_START, wait_until="domcontentloaded")
+            try:
+                page.fill('input[name="email"]', email)
+                page.fill('input[name="password"]', password)
+                page.click('button[type="submit"], input[type="submit"]')
+            except Exception as e:  # noqa: BLE001 - form markup varies; user can finish by hand
+                log.warning("could not auto-fill the login form (%s) — finish it in the window", e)
+            # Age-gate, only if shown.
+            try:
+                page.wait_for_selector("#country", timeout=4000)
+                page.select_option("#country", index=1)
+                page.select_option("#birthYear", "1990")
+                page.select_option("#birthMonth", "1")
+                page.select_option("#birthDay", "1")
+                page.click('button[type="submit"], input[type="submit"]')
+            except Exception:  # noqa: BLE001 - no age gate this time
+                pass
+            ok = self._await_auth_cookie(wait_s)
+        finally:
+            self._rehide_browser_window()
         log.info("credential login %s", "succeeded" if ok else "FAILED")
         return ok
 

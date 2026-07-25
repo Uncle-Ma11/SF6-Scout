@@ -605,6 +605,36 @@ def test_data_route_url_preserves_query():
         f"{base}/_next/data/BID/en/fighterslist/search/result.json?fighter_id=Ryu&page=1")
 
 
+def test_chromium_launch_args_hidden_mode():
+    from sf6_scout.session import chromium_launch_args
+
+    hidden = chromium_launch_args(headless=False, hide_browser=True)
+    assert "--window-position=-32000,-32000" in hidden
+    assert "--disable-backgrounding-occluded-windows" in hidden
+    # headless (hide is moot) or hide disabled: no off-screen positioning
+    for args in (chromium_launch_args(True, True), chromium_launch_args(False, False)):
+        assert not any(a.startswith("--window-position") for a in args)
+        assert "--no-first-run" in args  # base args always present
+
+
+def test_hide_browser_config_defaults():
+    s = Settings(_env_file=None)
+    # Headless can never work against Buckler's WAF — headed+hidden is the default.
+    assert s.headless is False
+    assert s.hide_browser is True
+
+
+def test_winctl_graceful_on_bad_input():
+    from sf6_scout import winctl
+
+    # Find with a sentinel no real window carries — empty, never raises.
+    assert winctl.find_windows("sf6-test-no-such-window-9f3a") == []
+    assert winctl.find_windows("") == []
+    # hwnd 0 / stale hwnd: refused politely on and off Windows.
+    assert winctl.hide_window(0) is False
+    assert winctl.reveal_window(0) is False
+
+
 # --------------------------------------------------------------------------- poller
 def test_poller_picks_opponent_side():
     props = {

@@ -83,7 +83,11 @@ class Settings(BaseSettings):
     capture_frames_per_detection: int = Field(default=6, ge=1, le=30)
 
     # --- browser / session -------------------------------------------------
-    headless: bool = True
+    # Buckler's WAF 403-blocks ALL headless Chromium (verified 2026-07-18), so the
+    # session must be headed; hide_browser keeps the headed window out of sight instead
+    # (off-screen + no taskbar entry + minimized, Windows-only; auto-revealed for login).
+    headless: bool = False
+    hide_browser: bool = True
     # Persistent Chromium user-data dir (cookies/session survive restarts).
     browser_profile_dir: Path | None = None  # default derived under data_dir
     use_stealth: bool = True

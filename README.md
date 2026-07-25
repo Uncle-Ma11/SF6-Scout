@@ -151,7 +151,10 @@ throw) and centralised constants. Confirm each in a logged-in **headed** browser
 - **Headless is hard-blocked**: Buckler's WAF returns **403 for headless Chromium on
   every request** — page navigations *and* `context.request` data-route fetches, classic
   headless-shell and new-headless (`channel="chromium"`) alike (verified 2026-07-18).
-  Run with `SF6_HEADLESS=false` and minimize the window; headed passes with stealth.
+  Run with `SF6_HEADLESS=false`; headed passes with stealth. The headed window is kept
+  invisible automatically (`SF6_HIDE_BROWSER`, default on): launched off-screen, no
+  taskbar/Alt-Tab entry, parked minimized, auto-revealed only for manual login
+  (CAPTCHA/2FA). Set `SF6_HIDE_BROWSER=false` to watch it while debugging.
 - **Long names overflow the name crop** (~13 chars at the fixed banner width): e.g.
   `Thinkspaghetti` OCRs as `Thinkspaghett`. Harmless in practice — the search endpoint's
   substring match + MR disambiguation resolved 9/9 including these (don't widen the
