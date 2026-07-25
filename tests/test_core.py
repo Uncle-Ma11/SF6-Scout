@@ -230,9 +230,11 @@ def test_resolve_regions_derives_from_packaged_reference():
 
 def test_reference_round_trips_to_verified_4k():
     # The normalized reference must reproduce the OCR-verified 3840x2160 boxes exactly.
+    # Name heights include the +18px bottom extension (2026-07-24) that keeps
+    # baseline-hanging '_' inside the crop (0/40 regressions on the raw corpus).
     regions, _ = resolve_regions(Settings(), 3840, 2160)
-    assert regions.left.name == (635, 1812, 340, 62)
-    assert regions.right.name == (2715, 1808, 300, 66)
+    assert regions.left.name == (635, 1812, 340, 80)
+    assert regions.right.name == (2715, 1808, 300, 84)
     assert regions.left.rating == (15, 1992, 260, 58)
     assert regions.right.rating == (3360, 1992, 262, 58)
 
