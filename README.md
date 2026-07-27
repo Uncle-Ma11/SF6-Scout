@@ -42,7 +42,9 @@ SF6 (borderless windowed)
 - **Windows** (Win11 recommended). The overlay + Desktop Duplication capture need the game
   **not** in exclusive fullscreen — set SF6 to **Borderless windowed** in display options.
 - **Python 3.11+**.
-- A logged-in **Capcom ID** (your main account is fine; volume is benign).
+- A **Capcom ID** — email + password (your main account is fine; volume is benign). The app
+  reads Buckler's *as you*, so signing in is a launch requirement, not a setting: `run`
+  opens a sign-in gate and starts nothing without a session.
 
 ## Install
 
@@ -53,7 +55,8 @@ pip install -e ".[paddle]"      # core + PaddleOCR (primary engine)
 playwright install chromium     # one-time browser download for the authed session
 ```
 
-Then copy `.env.example` → `.env` and fill in what you need (all optional to start):
+Then copy `.env.example` → `.env`. Nothing in it is required up front — the sign-in gate
+collects your Capcom ID on first launch and writes it back here:
 
 ```powershell
 Copy-Item .env.example .env
@@ -62,12 +65,36 @@ Copy-Item .env.example .env
 ## Quick start
 
 ```powershell
-sf6-scout auth                  # opens a browser; log in to Capcom ID once (session persists)
 sf6-scout calibrate             # drag boxes over BOTH players' name/rating + the trigger anchor
 # in .env: SF6_YOUR_FIGHTER_NAME (your in-game player name — the only identity input the
-#          scout needs; it's how it tells which side is you) and SF6_YOUR_CFN_ID (auth prints it)
-sf6-scout run                   # launches the overlay + control window; press Start
+#          scout needs; it's how it tells which side is you) and SF6_YOUR_CFN_ID (the
+#          SETTINGS tab's "Detect" button fills this in once you're signed in)
+sf6-scout run                   # sign in to Capcom ID, then the overlay + control window
 ```
+
+**The sign-in gate.** `run` asks for your Capcom ID email + password before the app exists,
+because that account *is* the data path. It resolves in this order:
+
+1. a still-valid saved session (the Chromium profile under `data/`) — a two-second splash,
+   no typing, which is the usual launch;
+2. saved credentials (`SF6_CAPCOM_EMAIL` / `SF6_CAPCOM_PASSWORD`, or *Remember this account*
+   from a previous launch) — submitted unattended;
+3. what you type. Leave *Remember this account* ticked and it's asked once, ever.
+
+Otherwise the browser stays hidden throughout. It surfaces only when the page needs *you* — a
+CAPTCHA, a verification code, a form we couldn't fill, or a stall past 20s — then re-hides.
+*Use the browser window* signs in on Capcom's own page if the automatic fill can't get through.
+Cancel or quit the gate and nothing launches. For layout/settings work without any of this,
+`sf6-scout gui` runs the whole GUI offline.
+
+**Switching accounts.** SETTINGS → **Switch account…**. Editing the email/password fields
+alone can't do it: being signed in is a cookie in the browser profile, and `is_authed()` only
+checks that one *exists*, not whose — so the button signs out (clearing cookies, keeping your
+calibration) and reopens the gate for fresh credentials. Your **CFN id** and **Fighter name**
+are then re-read from the new account, because they describe the account rather than the app:
+a leftover CFN id makes the poller report a stranger's matches as yours, and a leftover Fighter
+name makes the side-picker mistake *you* for the opponent. If the account's identity can't be
+read, both are cleared and you're told to set them — never left silently wrong.
 
 **M1 — prove OCR works first** (the feasibility gate, before anything else): collect ~15–20
 real loading-screen captures and run
@@ -94,9 +121,10 @@ Target: rating (MR/LP) correct ≥ ~95%, name exact/close ≥ ~80%. If that hold
 
 | Command | What it does |
 | --- | --- |
-| `sf6-scout auth` | Headed manual login; persists the session. Prints your CFN id. |
+| `sf6-scout auth` | Sign in from the terminal and persist the session — uses saved credentials if set, else a headed manual login. Optional: `run` has its own gate. Prints your CFN id. |
 | `sf6-scout calibrate [--image <file>]` | Drag region boxes + anchor over a screenshot; saves `calibration/<WxH>.json`. `--image` calibrates against a saved capture instead of a live grab. |
-| `sf6-scout run` | Launch the live scout (overlay + control window). |
+| `sf6-scout run` | Launch the live scout: Capcom ID sign-in gate, then the overlay + control window. Exits 1 if the sign-in is cancelled. |
+| `sf6-scout gui` | The whole GUI offline — no browser, no sign-in, no game. For layout, theme and settings work. |
 | `sf6-scout ocr-test <img> [--profile P] [--whole]` | OCR a still image (M1 tool). Auto-detects resolution and derives the reading areas; `--profile` forces a saved one, `--whole` dumps all text. |
 | `sf6-scout purge [--all] [-y]` | Delete the cache/session. `--all` also removes calibration + browser profile (logs out). |
 
@@ -145,7 +173,16 @@ throw) and centralised constants. Confirm each in a logged-in **headed** browser
 - [ ] **Battle-log ingestion latency** — play one game, poll `/battlelog`, time until the
       replay appears (decides whether polling helps by game 2). → tune `SF6_POLL_INTERVAL_S`.
 - [ ] **Own CFN id path** — the pageProps location of the logged-in user. → `session.py`
-      `_scan_for_own_short_id`; fallback is to set `SF6_YOUR_CFN_ID` manually.
+      `own_id_candidates` offers every "me"-shaped source (top-level `sid`, `common.user.*`,
+      any node with an explicit me-marker) and `app._detect_identity` confirms each by
+      fetching its profile — a candidate that returns a name is real, and the name is the
+      other half of the identity. **Ids merely sitting beside `fighter_id`/`personal_info`
+      are excluded on purpose**: on the home page those are rankings, so accepting one
+      would adopt a stranger. When nothing is found the home pageProps is dumped to
+      `data/debug/whoami-<ts>.json` — that dump is how this path gets confirmed, since it
+      can't be reproduced without a live logged-in session. Fallback: set `SF6_YOUR_CFN_ID`
+      by hand (it's the number in your profile URL); the Fighter name then follows from the
+      confirmed `personal_info.fighter_id` field (`fetcher.fetch_own_identity`).
 
 **Confirmed live:**
 - **Headless is hard-blocked**: Buckler's WAF returns **403 for headless Chromium on
@@ -170,7 +207,9 @@ throw) and centralised constants. Confirm each in a logged-in **headed** browser
   crop: banner decor art contains letter shapes that would pollute the read).
 - Login: credential login (email/password + age-gate) works; the logged-in signal is the
   **`buckler_id` cookie** (the home page loads when logged out, so a URL check is a false
-  positive — `is_authed` checks the cookie).
+  positive — `is_authed` checks the cookie). A rejected sign-in has no event either, so
+  `_await_auth_cookie` watches the login page for a visible error after an 8s grace —
+  long enough that a CAPTCHA/2FA page isn't mistaken for a wrong password.
 - Fetch: profile data comes from the **Next.js data route**
   `…/_next/data/{buildId}/en/profile/{id}/play.json` (reliable JSON; the HTML `__NEXT_DATA__`
   is flaky on deep-links). buildId is auto-refreshed on a 404. **stealth must be applied**
@@ -189,6 +228,8 @@ src/sf6_scout/
   capture.py    dxcam/mss capture, anchor template match, region model + calibration I/O
   ocr.py        preprocess + Paddle/EasyOCR/Tesseract engines + multi-frame aggregator
   session.py    Playwright (persistent context) on its own thread; auth; __NEXT_DATA__ reads
+  login.py      the launch gate (Qt): mandatory Capcom ID sign-in before the app exists —
+                reuses a saved session, else saved/typed credentials, else Capcom's own page
   build_id.py   Next.js buildId extract/cache
   resolver.py   name + MR/LP -> short_id (search + disambiguation)
   fetcher.py    short_id -> /play -> flattened ScoutCard (tolerant)

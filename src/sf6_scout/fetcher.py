@@ -247,3 +247,16 @@ def fetch_scouting(
     props = session.get_page_props(play_url(short_id))
     card = flatten_play(props, short_id=short_id, your_character=your_character)
     return card, props
+
+
+def fetch_own_identity(session: BrowserSession, short_id: str) -> str | None:
+    """Your own Fighter ID (display name), read from your own profile.
+
+    Exactly the field the overlay shows for opponents
+    (``fighter_banner_info.personal_info.fighter_id``) — so this adds no new schema
+    surface: if opponent names work, this works. It exists because the scout needs your
+    display name to tell which VS-screen side is *you*, and a name left over from a
+    previous account makes it pick the wrong side.
+    """
+    card, _props = fetch_scouting(session, short_id)
+    return card.name

@@ -188,6 +188,12 @@ QSlider::handle:horizontal {{
     width: 12px; margin: -5px 0; border-radius: 6px;
     background: {GOLD}; border: 1px solid {GOLD_DEEP};
 }}
+/* Indeterminate activity bar (the login gate's "working…"): a thin gold sweep. */
+QProgressBar {{
+    background: {BG_INPUT}; border: 1px solid {BORDER_DARK};
+    min-height: 4px; max-height: 4px;
+}}
+QProgressBar::chunk {{ background: {GOLD}; width: 18px; margin: 0 1px; }}
 QLabel[muted="true"] {{ color: {MUTED}; }}
 QLabel[goldhead="true"] {{
     color: {GOLD_LIGHT}; font-family: {_HEADING_QSS}; font-weight: 600;

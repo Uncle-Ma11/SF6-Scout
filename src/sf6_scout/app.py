@@ -576,6 +576,7 @@ class ScoutApp:
         if self.control.settings_page is not None:
             self.control.settings_page.settingsApplied.connect(self._on_settings_applied)
             self.control.settings_page.detectCfnRequested.connect(self._on_detect_cfn)
+            self.control.settings_page.switchAccountRequested.connect(self._on_switch_account)
 
         self.watcher.start()
 
@@ -718,25 +719,132 @@ class ScoutApp:
             self._pending_capture_restart = False
             QMetaObject.invokeMethod(self.capture, "start_loop", Qt.QueuedConnection)
 
+    # ---- account identity (who the signed-in account is) -------------------
+    # At most this many candidate ids are fetched before giving up (each is one request).
+    _ID_CANDIDATE_LIMIT = 4
+
+    def _detect_identity(self) -> tuple[str | None, str | None]:
+        """``(short_id, fighter_name)`` for the signed-in account; either may be None.
+
+        Only the *id* is uncertain — Buckler's own-user pageProps path is unconfirmed, so
+        the session offers several candidates. Each is confirmed by fetching its profile:
+        a candidate that yields a display name is a real profile, and the name is exactly
+        what we needed anyway, from the same field the overlay uses for opponents. So the
+        fetch is validation and payload in one, and nothing is adopted unverified.
+        Blocking network work — call it off the GUI thread.
+        """
+        try:
+            candidates = self.session.own_id_candidates()
+        except Exception as e:  # noqa: BLE001
+            log.warning("own-id lookup failed: %s", e)
+            return None, None
+        first: str | None = None
+        for sid in candidates[:self._ID_CANDIDATE_LIMIT]:
+            first = first or sid
+            try:
+                name = fetcher.fetch_own_identity(self.session, sid)
+            except Exception as e:  # noqa: BLE001 - try the next candidate
+                log.warning("profile fetch failed for candidate %s: %s", sid, e)
+                continue
+            if name:
+                log.info("identity confirmed: %s = %r", sid, name)
+                return sid, name
+            log.info("candidate %s has no profile name — trying the next", sid)
+        # Nothing confirmed. Hand back the best guess (if any) with no name, so the caller
+        # can offer it for confirmation rather than pretending it's verified.
+        return first, None
+
+    def _persist_identity(self, short_id: str | None, fighter_name: str | None) -> None:
+        """Write both identity fields to .env and adopt them live (None clears)."""
+        changes = {"your_cfn_id": short_id, "your_fighter_name": fighter_name}
+        fresh, err = settings_store.save_changes(changes)
+        if err:
+            log.warning("could not store your identity: %s", err)
+            return
+        settings_store.apply_live(self.settings, fresh, changes)
+        self._your_id = self.settings.your_cfn_id or None
+        self.pollerw.your_id = self._your_id
+
     def _on_detect_cfn(self) -> None:
         page = self.control.settings_page
 
         def do_detect() -> None:
-            try:
-                sid = self.session.whoami()
-            except Exception:  # noqa: BLE001
-                sid = None
-            if sid:
-                self._your_id = sid
-                self.pollerw.your_id = sid
-                QMetaObject.invokeMethod(page, "set_cfn_id", Qt.QueuedConnection,
-                                         Q_ARG(str, str(sid)))
-                self.controller.statusMessage.emit(f"your CFN id: {sid}")
-            else:
+            sid, name = self._detect_identity()
+            if not sid:
                 self.controller.statusMessage.emit(
-                    "could not detect your CFN id — log in first (Auth)")
+                    "could not detect your CFN id — paste it from your profile URL "
+                    "(the log says where a diagnostic dump was written)")
+                return
+            self._your_id = sid
+            self.pollerw.your_id = sid
+            if page is not None:
+                QMetaObject.invokeMethod(page, "set_identity", Qt.QueuedConnection,
+                                         Q_ARG(str, sid), Q_ARG(str, name or ""))
+            self.controller.statusMessage.emit(
+                f"your CFN id: {sid} ({name}) — press APPLY to keep it" if name else
+                f"found {sid}, but it has no Buckler's profile — check it's yours before APPLY")
 
         threading.Thread(target=do_detect, name="detect-cfn", daemon=True).start()
+
+    def _on_switch_account(self) -> None:
+        """Sign out and re-run the launch gate for a different Capcom ID.
+
+        The gate owns every blocking step (sign-out, browser, login) on its own worker
+        thread, so this stays a plain modal call from the GUI thread.
+        """
+        from .login import require_login
+
+        if not self.control.confirm_switch_account():
+            return
+        if self._scouting:
+            self._on_stop()
+        if not require_login(self.settings, self.session, parent=self.control,
+                             switch_account=True):
+            self.control.set_status(
+                "signed out — press Log in to sign in again, or Switch account to retry")
+            return
+        self._adopt_identity(switched=True)
+
+    def _adopt_identity(self, *, switched: bool) -> None:
+        """Read CFN id + Fighter name off the signed-in account and adopt them.
+
+        Both belong to the *account*, not to the app. After a switch a leftover pair is
+        silently wrong rather than merely stale — the poller would report a stranger's
+        matches as yours, and ``pick_opponent`` compares the VS names against your Fighter
+        name, so the wrong one makes it scout YOU — hence ``switched`` rewrites them
+        wholesale, clearing them if the new account's identity can't be read.
+
+        At startup (``switched=False``) nothing is ever cleared: an unset CFN id is just
+        unset, and wiping a hand-typed Fighter name to "fix" it would be vandalism.
+        """
+        page = self.control.settings_page
+        self.control.set_status("reading your account's identity…")
+
+        def do_adopt() -> None:
+            sid, name = self._detect_identity()
+            # Only a *confirmed* pair is stored. An unconfirmed candidate is offered in the
+            # form for the user to accept with APPLY — writing a guess to .env would be the
+            # same silent-wrongness this whole flow exists to prevent.
+            if name:
+                self._persist_identity(sid, name)
+            elif switched:
+                self._persist_identity(None, None)
+            if page is not None:
+                QMetaObject.invokeMethod(page, "refresh_from_settings", Qt.QueuedConnection)
+            if name:
+                self.controller.statusMessage.emit(
+                    f"{'switched to' if switched else 'signed in as'} {name} ({sid})")
+                return
+            if sid and page is not None:
+                QMetaObject.invokeMethod(page, "set_identity", Qt.QueuedConnection,
+                                         Q_ARG(str, sid), Q_ARG(str, ""))
+            self.controller.statusMessage.emit(
+                f"is CFN id {sid} yours? confirm it and your Fighter name on SETTINGS, "
+                "then APPLY" if sid else
+                "could not read your CFN id or Fighter name from the account — set them "
+                "on the SETTINGS tab before starting (details in the log)")
+
+        threading.Thread(target=do_adopt, name="adopt-identity", daemon=True).start()
 
     def _on_auth(self) -> None:
         def do_auth() -> None:
@@ -771,25 +879,17 @@ class ScoutApp:
             self.control.set_status(f"calibration saved: {profile}")
 
     def _resolve_your_id(self) -> None:
-        def do_resolve() -> None:
-            try:
-                sid = self.session.whoami()
-            except Exception:  # noqa: BLE001
-                sid = None
-            if sid:
-                self._your_id = sid
-                self.pollerw.your_id = sid
-                self.controller.statusMessage.emit(f"your CFN id: {sid}")
-            else:
-                self.controller.statusMessage.emit(
-                    "could not auto-detect your CFN id — set SF6_YOUR_CFN_ID for the poller"
-                )
-
-        threading.Thread(target=do_resolve, name="whoami", daemon=True).start()
+        """After a login with no CFN id on file: read it (and the name) off the account."""
+        self._on_detect_cfn()
 
     # ---- run --------------------------------------------------------------
     def show(self) -> None:
         self.control.show()
+        if not self.settings.your_cfn_id:
+            # No id on file and we just signed in — read it off the account now. Leaving
+            # the fields blank until the user finds the Detect button means the poller and
+            # the VS side-picker are both silently disabled in the meantime.
+            self._adopt_identity(switched=False)
 
     def shutdown(self) -> None:
         self.watcher.stop()

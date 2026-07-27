@@ -16,9 +16,12 @@ from __future__ import annotations
 
 import json
 import queue
+import re
 import threading
 import time
 from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FuturesTimeoutError
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from . import winctl
@@ -36,6 +39,13 @@ LOGIN_FINALIZE = f"{BUCKLER_BASE}/auth/loginep?redirect_url=/"
 
 _BLOCK_STATUSES = {403, 429}
 _DEFAULT_TIMEOUT_MS = 20_000
+# Login-form fields specifically: shorter than the page default so a form that isn't
+# there (markup change, or Capcom skipping straight past it) fails fast instead of
+# stacking three 20s waits before we fall back to the human.
+_FORM_TIMEOUT_MS = 8_000
+# How long a sign-out waits for its turn on the browser thread before reporting that the
+# browser is busy. Generous, because it may be queued behind a legitimate slow fetch.
+_SIGN_OUT_TIMEOUT_S = 60.0
 # The session cookie Buckler's sets on a successful login (the reliable "am I logged in"
 # signal — the home page loads fine when logged out, so a URL check is a false positive).
 _AUTH_COOKIE = "buckler_id"
@@ -43,6 +53,41 @@ _AUTH_COOKIE = "buckler_id"
 # Stamped into the page title at startup so winctl can find OUR native window — the
 # Chromium window class alone would also match the user's own Chrome/Edge windows.
 _WINDOW_TITLE_SENTINEL = "sf6-scout-browser"
+
+# Capcom ID path fragments that mean the login is DONE. Same host as the login form, so
+# without this the host check below misreads success as "still on the login page".
+_CID_SIGNED_IN_PATHS = ("/mypage",)
+# How many times to try the Buckler's finalize hop before calling the login lost.
+_MAX_FINALIZE_ATTEMPTS = 4
+
+# Where a rejected login shows up. Capcom's markup is not ours to rely on, so this is a
+# net of generic candidates, read best-effort and only ever used to *explain* a failure.
+_LOGIN_ERROR_SELECTORS = (
+    "[role='alert']",
+    ".error-message",
+    ".errorMessage",
+    ".p-form__error",
+    "[class*='error-text']",
+    "[class*='errorText']",
+)
+# Login-page text that means "a human step is in progress", NOT "credentials rejected" —
+# these must keep the wait alive so the user can finish it in the revealed window.
+_SOFT_ERROR_HINTS = (
+    "captcha", "recaptcha", "robot",
+    "verification code", "authentication code", "one-time", "security code",
+    "two-step", "two-factor",
+    "認証コード", "確認コード", "2段階",
+)
+# Widgets that only a human can clear. Their presence is what reveals the parked window
+# mid-login, so the user never sees a browser during an ordinary automated sign-in.
+_HUMAN_STEP_SELECTORS = (
+    "iframe[src*='recaptcha']",
+    "iframe[src*='hcaptcha']",
+    ".g-recaptcha",
+    "[class*='captcha']",
+    "input[autocomplete='one-time-code']",
+    "input[name*='otp']",
+)
 
 _HIDDEN_WINDOW_ARGS = [
     # Born far off-screen so there is no on-screen flash before winctl parks it
@@ -67,8 +112,44 @@ def chromium_launch_args(headless: bool, hide_browser: bool) -> list[str]:
     return args
 
 
+def login_page_signal(text: str | None) -> tuple[str | None, str]:
+    """Classify visible login-page text into what the waiter should do about it.
+
+    Returns ``("reject", message)`` to fail the login with a reason, ``("human", "")``
+    when the page is asking for something only the user can supply (so the parked window
+    must be revealed, not treated as a failure), or ``(None, "")`` for text that is empty
+    or implausibly long — a whole page scraped by a too-greedy selector.
+    """
+    collapsed = " ".join((text or "").split())
+    if not 4 <= len(collapsed) <= 300:
+        return None, ""
+    if any(hint in collapsed.lower() for hint in _SOFT_ERROR_HINTS):
+        return "human", ""
+    return "reject", collapsed
+
+
+@dataclass(frozen=True)
+class LoginResult:
+    """Outcome of one login attempt — truthy on success, with a reason either way.
+
+    The message is what the login gate shows the user, so it has to say *why*: "the
+    email or password is incorrect" is actionable, a bare False is not.
+    """
+
+    ok: bool
+    message: str = ""
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+
 class SessionExpiredError(RuntimeError):
     """Raised when a navigation lands on the login flow (re-auth needed)."""
+
+
+class BrowserBusyError(RuntimeError):
+    """Raised when a user action can't be served because an earlier job still holds the
+    browser thread. Transient by nature — the fix is to retry, not to reconfigure."""
 
 
 class HardBlockError(RuntimeError):
@@ -353,39 +434,209 @@ class BrowserSession:
             log.warning("is_authed check failed: %s", e)
             return False
 
+    def _clear_cookies(self) -> None:
+        """Browser-thread: drop every cookie in the context."""
+        self._context.clear_cookies()
+
+    def sign_out(self) -> None:
+        """Forget the signed-in account, keeping the profile (and calibration) intact.
+
+        Clearing cookies is what makes a *different* account reachable at all:
+        :meth:`is_authed` only asks whether a ``buckler_id`` cookie exists, never whose,
+        and Capcom's login page bounces a live session straight past the form — so
+        without this, "switch account" would just re-finalise the old one. The
+        alternative, deleting the user-data dir, throws away far more than the session.
+
+        Raises :class:`BrowserBusyError` when the browser thread is still working through an
+        earlier request. One job runs at a time, so a user action can genuinely queue behind
+        a slow fetch — and saying *that* is far more useful than a generic timeout, because
+        the answer is just to try again in a moment.
+        """
+        try:
+            self._submit(self._clear_cookies, timeout=_SIGN_OUT_TIMEOUT_S)
+        except FuturesTimeoutError as e:
+            raise BrowserBusyError(
+                "the browser is still busy with an earlier request") from e
+        log.info("signed out — session cookies cleared")
+
+    def login_with_credentials(
+        self, email: str, password: str, wait_s: float = 180.0
+    ) -> LoginResult:
+        """Sign in with the credentials the caller supplies (the login gate's path).
+
+        Distinct from :meth:`ensure_authed` in that nothing has to be saved to ``.env``
+        first — the gate can validate what the user just typed before deciding whether
+        to store it.
+        """
+        return self._submit(lambda: self._credential_login(email, password, wait_s),
+                            timeout=wait_s + 60)
+
+    def login_interactive(self, timeout_s: float = 300.0) -> LoginResult:
+        """Open Capcom's own login page and wait for the user to finish it by hand."""
+        return self._submit(lambda: self._interactive_login(timeout_s),
+                            timeout=timeout_s + 30)
+
     def ensure_authed(self, interactive: bool = False, login_timeout_s: float = 300.0) -> bool:
         """Reuse the persistent session if valid; else log in.
 
-        ``interactive=True`` (used by ``sf6-scout auth``) opens the login page and waits
-        for the operator to finish (manual login — the lowest CAPTCHA/ban risk). Without
-        it, a logged-out state raises so the caller can prompt the user to run ``auth``.
+        ``interactive=True`` opens the login page and waits for the operator to finish
+        (manual login — the lowest CAPTCHA/ban risk). Without it, saved credentials are
+        submitted; with neither, a logged-out state raises so the caller can prompt.
         """
         if self.is_authed():
             log.info("session OK (reused persistent login)")
             return True
         if interactive:
-            return bool(self._submit(lambda: self._interactive_login(login_timeout_s),
-                                     timeout=login_timeout_s + 30))
+            return bool(self.login_interactive(login_timeout_s))
         if self.settings.capcom_email and self.settings.capcom_password:
-            return bool(self._submit(lambda: self._credential_login(180.0), timeout=210))
+            return bool(self.login_with_credentials(
+                self.settings.capcom_email,
+                self.settings.capcom_password.get_secret_value(),
+            ))
         raise SessionExpiredError(
             "not logged in. Run `sf6-scout auth` to log in once (session persists)."
         )
 
-    def whoami(self) -> str | None:
-        """Best-effort: read the logged-in user's own short_id (for the poller).
+    def own_id_candidates(self) -> list[str]:
+        """Ordered short_id candidates for the logged-in user — *validate before trusting*.
 
-        DISCOVERY (plan §13): the exact pageProps path for the current user is not
-        confirmed. We scan a few likely shapes and return None if not found — the
-        operator can set SF6_YOUR_CFN_ID manually.
+        DISCOVERY (plan §13): Buckler's documents nothing about where it puts the current
+        user, so this returns every plausible answer for the caller to confirm by fetching
+        the profile (see ``app.ScoutApp._detect_identity``).
+
+        Runs on the browser thread against a **real navigation**, not the data route:
+        Buckler's home data route is a cached static payload that reports
+        ``common.loginUser.flg == False`` for everybody (verified 2026-07-26 from a
+        whoami dump taken while genuinely signed in), so it cannot carry an identity no
+        matter how it is searched. Profile routes are per-user, which is why *those*
+        fetches work.
         """
-        props = self.get_page_props(BUCKLER_HOME)
-        return _scan_for_own_short_id(props)
+        return self._submit(self._collect_own_ids)
+
+    def _collect_own_ids(self) -> list[str]:  # browser thread
+        # A plain navigation with a SHORT, single-attempt __NEXT_DATA__ read — not
+        # _goto_next_data. That helper retries 3x20s waiting for non-shell pageProps, which
+        # cost 62s of a blocked browser thread here (verified 2026-07-26) while every user
+        # action queued behind it. The identity usually comes from the header anyway, so a
+        # missing __NEXT_DATA__ is an expected outcome, not something to wait out.
+        self.rate.check()
+        self.rate.pace()
+        self._page.goto(BUCKLER_HOME, wait_until="domcontentloaded")
+        if self._is_login_url(self._page.url):
+            raise SessionExpiredError("redirected to login while reading your identity")
+        props = self._read_page_props_once()
+        found = own_id_candidates(props)
+        # The site's own header links to YOUR profile when signed in ("Profile" in the
+        # account menu) — a second, independent source in case the render withholds it.
+        for sid in self._own_ids_from_header():
+            if sid not in found:
+                found.append(sid)
+        if found:
+            log.info("own short_id candidates: %s", found)
+        else:
+            log.warning("could not find your short_id on Buckler's home page "
+                        "(pageProps keys: %s, loginUser: %s)",
+                        sorted(props) if isinstance(props, dict) else props,
+                        (props.get("common") or {}).get("loginUser")
+                        if isinstance(props, dict) else None)
+            self._dump_whoami(props)
+        return found
+
+    def whoami(self) -> str | None:
+        """The single best guess at the logged-in user's own short_id (unvalidated)."""
+        found = self.own_id_candidates()
+        return found[0] if found else None
+
+    _LIGHT_READ_MS = 5_000
+
+    def _read_page_props_once(self) -> dict:
+        """pageProps from the current page, one attempt, short timeout, {} on any miss."""
+        try:
+            self._page.wait_for_selector("#__NEXT_DATA__", timeout=self._LIGHT_READ_MS)
+            content = self._page.locator("#__NEXT_DATA__").text_content()
+            data = json.loads(content) if content else {}
+        except Exception as e:  # noqa: BLE001 - absence is an expected outcome here
+            log.debug("light __NEXT_DATA__ read failed: %s", e)
+            return {}
+        return (data.get("props") or {}).get("pageProps") or {}
+
+    def _own_ids_from_header(self, wait_s: float = 6.0) -> list[str]:  # browser thread
+        """short_ids linked from the site's own header/nav — i.e. *your* profile link.
+
+        Scoped to the header on purpose: an unscoped sweep would also collect rankings and
+        featured players from the page body and hand back a stranger.
+
+        Polled rather than read once: if the page is statically generated (which its
+        user-independent pageProps suggests), the account menu is filled in by client-side
+        hydration *after* domcontentloaded, so a single immediate scan would find nothing.
+        Returns as soon as a link appears, so a server-rendered header costs no wait.
+        """
+        deadline = time.monotonic() + wait_s
+        while True:
+            out: list[str] = []
+            for selector in _HEADER_PROFILE_SELECTORS:
+                try:
+                    hrefs = self._page.eval_on_selector_all(
+                        selector, "els => els.map(e => e.getAttribute('href') || '')")
+                except Exception:  # noqa: BLE001 - a probe over markup we don't control
+                    continue
+                for href in hrefs or []:
+                    match = _PROFILE_HREF_RE.search(href or "")
+                    if match and match.group(1) not in out:
+                        out.append(match.group(1))
+            if out or time.monotonic() >= deadline:
+                return out
+            self._page.wait_for_timeout(500)
+
+    def _page_profile_hrefs(self) -> list[str]:  # browser thread
+        """Every /profile/ link on the page — diagnostics only, NOT candidates."""
+        try:
+            return self._page.eval_on_selector_all(
+                "a[href*='/profile/']", "els => els.map(e => e.getAttribute('href') || '')") or []
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _dump_whoami(self, props: dict) -> None:
+        """Save what the page actually returned, so the own-id path can be found offline.
+
+        Includes the rendered header and every profile link: if the identity isn't in
+        pageProps it is probably in the markup, and this is the only way to see either
+        without a live signed-in session. Never fatal.
+        """
+        try:
+            header_html = ""
+            try:
+                header_html = self._page.eval_on_selector(
+                    "header", "el => el.outerHTML") or ""
+            except Exception:  # noqa: BLE001 - no <header>, or selector unsupported
+                pass
+            payload = {
+                "url": self._page.url,
+                "page_props": props,
+                "profile_hrefs": self._page_profile_hrefs(),
+                "header_html": header_html[:20000],
+            }
+            out = self.settings.data_dir / "debug"
+            out.mkdir(parents=True, exist_ok=True)
+            path = out / f"whoami-{time.strftime('%Y%m%d-%H%M%S')}.json"
+            path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            log.warning("wrote %s — send this file to find where your own id lives", path)
+        except Exception as e:  # noqa: BLE001 - diagnostics must never break the app
+            log.debug("whoami dump failed: %s", e)
 
     # ---- login internals (browser thread) ---------------------------------
     @staticmethod
     def _is_login_url(url: str) -> bool:
+        """Are we sitting in the Capcom ID login flow (as opposed to signed in)?
+
+        The signed-in check has to come first: Capcom ID serves its post-login landing
+        page from the *same host* as the form (``cid.capcom.com/ja/mypage/``), so a host
+        match alone reads a completed login as "still logging in" — and then the
+        finalize hop that mints ``buckler_id`` never fires and the wait runs to timeout.
+        """
         u = (url or "").lower()
+        if any(path in u for path in _CID_SIGNED_IN_PATHS):
+            return False
         return (
             "cid.capcom.com" in u
             or "auth.cid.capcom.com" in u
@@ -393,71 +644,153 @@ class BrowserSession:
             or "/login" in u and "buckler" not in u
         )
 
-    def _await_auth_cookie(self, timeout_s: float) -> bool:
+    def _visible(self, selector: str) -> bool:
+        """Is anything matching ``selector`` on screen right now? Never raises."""
+        try:
+            return self._page.locator(selector).first.is_visible()
+        except Exception:  # noqa: BLE001 - a probe, not a contract
+            return False
+
+    def _login_page_signal(self) -> tuple[str | None, str]:
+        """Read the login page: ``("reject", why)``, ``("human", "")`` or ``(None, "")``.
+
+        Best-effort throughout — every failure mode here (missing element, detached node,
+        selector hiccup) just means "nothing to report, keep waiting".
+        """
+        human = False
+        for selector in _LOGIN_ERROR_SELECTORS:
+            if not self._visible(selector):
+                continue
+            try:
+                text = self._page.locator(selector).first.text_content(timeout=500)
+            except Exception:  # noqa: BLE001
+                continue
+            kind, message = login_page_signal(text)
+            if kind == "reject":
+                return kind, message
+            human = human or kind == "human"
+        if human or any(self._visible(s) for s in _HUMAN_STEP_SELECTORS):
+            return "human", ""
+        return None, ""
+
+    def _await_auth_cookie(
+        self,
+        timeout_s: float,
+        detect_errors_after_s: float | None = None,
+        reveal_after_s: float | None = None,
+    ) -> LoginResult:
         """Poll until the Buckler's session cookie appears (shared by both login paths).
 
         Every couple of seconds: if the cookie is set we're done; once the browser has
-        left the Capcom login domain, finalise on Buckler's so the cookie is written.
-        This is what lets the user finish anything extra (CAPTCHA / 2FA) by hand in the
-        headed window even when we pre-filled the form.
-        """
-        import time
+        left the Capcom login flow — *including* landing on Capcom ID's signed-in page —
+        finalise on Buckler's so the cookie is written.
 
-        deadline = time.monotonic() + timeout_s
+        ``detect_errors_after_s`` arms rejection detection once that many seconds have
+        passed with us still on the login page: without it a mistyped password is
+        indistinguishable from a slow human and burns the whole timeout. The grace period
+        is what keeps a CAPTCHA/2FA page — which can also render error-ish nodes — from
+        being mistaken for a rejection.
+
+        ``reveal_after_s`` means the window is currently parked out of sight: reveal it
+        as soon as the page wants something only the user can give, and unconditionally
+        after that many seconds as a backstop, so an undetected human step can never
+        strand the login behind an invisible window.
+        """
+        start = time.monotonic()
+        deadline = start + timeout_s
+        revealed = reveal_after_s is None  # None => caller already revealed it
+        finalizes = 0
         while time.monotonic() < deadline:
             self._page.wait_for_timeout(2000)
             if self._has_auth_cookie():
                 log.info("login detected — session persisted to %s",
                          self.settings.resolved_browser_profile_dir)
-                return True
+                return LoginResult(True, "signed in")
             if not self._is_login_url(self._page.url):
+                finalizes += 1
                 try:
                     self._page.goto(LOGIN_FINALIZE, wait_until="domcontentloaded")
                     self._page.goto(BUCKLER_HOME, wait_until="domcontentloaded")
                 except Exception:  # noqa: BLE001
                     pass
                 if self._has_auth_cookie():
-                    return True
-        return False
+                    return LoginResult(True, "signed in")
+                # Past the Capcom side but Buckler's won't mint the cookie: retrying
+                # forever would just stall silently until the timeout, and each hop
+                # navigates the page away, so give up with something diagnosable.
+                if finalizes >= _MAX_FINALIZE_ATTEMPTS:
+                    return LoginResult(False, "signed in to Capcom ID, but Buckler's did "
+                                              "not return a session — try again shortly")
+                continue
+            # Still on Capcom's login flow: read the page only if an answer would change
+            # what we do next (fail it, or bring the window into view).
+            elapsed = time.monotonic() - start
+            errors_armed = (detect_errors_after_s is not None
+                            and elapsed >= detect_errors_after_s)
+            kind, message = (self._login_page_signal() if errors_armed or not revealed
+                             else (None, ""))
+            if kind == "reject" and errors_armed:
+                log.warning("Capcom login rejected: %s", message)
+                return LoginResult(False, f"Capcom says: {message}")
+            if not revealed and (kind == "human" or elapsed >= reveal_after_s):
+                log.info("login needs you%s — showing the browser window",
+                         " (verification step)" if kind == "human" else "")
+                self._reveal_browser_window()
+                revealed = True
+        return LoginResult(False, "timed out waiting for the login to complete")
 
-    def _interactive_login(self, timeout_s: float) -> bool:
+    def _interactive_login(self, timeout_s: float) -> LoginResult:
         log.info("opening login page — complete the Capcom ID login in the browser window…")
         self._reveal_browser_window()
         try:
             self._page.goto(LOGIN_START, wait_until="domcontentloaded")
-            if self._await_auth_cookie(timeout_s):
-                return True
-            log.error("interactive login timed out")
-            return False
+            res = self._await_auth_cookie(timeout_s)
+            if not res:
+                log.error("interactive login did not complete: %s", res.message)
+            return res
         finally:
             self._rehide_browser_window()
 
-    def _credential_login(self, wait_s: float = 180.0) -> bool:
-        """Capcom ID login pre-filled from the saved email/password (plan §8).
+    # Seconds to let the post-submit dance settle before a visible error on the login
+    # page counts as a rejection (see _await_auth_cookie).
+    _ERROR_GRACE_S = 8.0
+    # Backstop for showing the parked window when a login stalls: comfortably longer than
+    # a healthy sign-in (~10s), short enough that a missed CAPTCHA isn't a dead end.
+    _REVEAL_AFTER_S = 20.0
 
-        We type the credentials and submit, but then wait for the session cookie exactly
-        like the manual flow — so if Capcom throws a CAPTCHA/2FA the (headed) window is
-        right there for the user to finish it. The password is never logged.
+    def _credential_login(
+        self, email: str, password: str, wait_s: float = 180.0
+    ) -> LoginResult:
+        """Capcom ID login driven from an email/password pair (plan §8).
+
+        We type the credentials and submit, then wait for the session cookie exactly like
+        the manual flow. The window stays parked out of sight for an ordinary sign-in —
+        the whole point of hidden-browser mode — and is revealed only if the page turns
+        out to need the user (CAPTCHA/2FA, a form we couldn't fill, or a stall). The
+        password is never logged.
         """
-        email = self.settings.capcom_email
-        password = (
-            self.settings.capcom_password.get_secret_value()
-            if self.settings.capcom_password else None
-        )
         if not (email and password):
-            raise SessionExpiredError("credential login requires SF6_CAPCOM_EMAIL/PASSWORD")
+            return LoginResult(False, "email and password are both required")
         page = self._page
-        # Revealed for the whole attempt: a CAPTCHA/2FA can appear at any point after
-        # submit with no detectable event, and the user just clicked "Log in" anyway.
-        self._reveal_browser_window()
+        filled = True
         try:
             page.goto(LOGIN_START, wait_until="domcontentloaded")
-            try:
-                page.fill('input[name="email"]', email)
-                page.fill('input[name="password"]', password)
-                page.click('button[type="submit"], input[type="submit"]')
-            except Exception as e:  # noqa: BLE001 - form markup varies; user can finish by hand
-                log.warning("could not auto-fill the login form (%s) — finish it in the window", e)
+            if not self._is_login_url(page.url):
+                # Capcom bounced us straight past the form: the Capcom ID session is
+                # already live and only Buckler's cookie is missing. Nothing to type —
+                # hunting for a form that isn't there would just burn the fill timeouts.
+                log.info("Capcom ID session already active — finalising on Buckler's")
+            else:
+                try:
+                    page.fill('input[name="email"]', email, timeout=_FORM_TIMEOUT_MS)
+                    page.fill('input[name="password"]', password, timeout=_FORM_TIMEOUT_MS)
+                    page.click('button[type="submit"], input[type="submit"]',
+                               timeout=_FORM_TIMEOUT_MS)
+                except Exception as e:  # noqa: BLE001 - markup varies; user can finish by hand
+                    filled = False
+                    log.warning("could not auto-fill the login form (%s) — showing the "
+                                "window so you can finish it", e)
+                    self._reveal_browser_window()
             # Age-gate, only if shown.
             try:
                 page.wait_for_selector("#country", timeout=4000)
@@ -468,28 +801,85 @@ class BrowserSession:
                 page.click('button[type="submit"], input[type="submit"]')
             except Exception:  # noqa: BLE001 - no age gate this time
                 pass
-            ok = self._await_auth_cookie(wait_s)
+            # If the auto-fill missed, the user is already driving the visible window —
+            # errors on screen are theirs to read, so don't call those a rejection.
+            res = self._await_auth_cookie(
+                wait_s,
+                detect_errors_after_s=self._ERROR_GRACE_S if filled else None,
+                reveal_after_s=self._REVEAL_AFTER_S if filled else None,
+            )
         finally:
             self._rehide_browser_window()
-        log.info("credential login %s", "succeeded" if ok else "FAILED")
-        return ok
+        if not res and filled and "timed out" in res.message:
+            res = LoginResult(False, "the sign-in did not complete — check the email and "
+                                     "password, or finish it in the browser window")
+        log.info("credential login %s", "succeeded" if res else f"FAILED ({res.message})")
+        return res
 
 
-def _scan_for_own_short_id(props: dict) -> str | None:
-    """Heuristic walk of pageProps for the logged-in user's short_id. Tolerant by design."""
+# A CFN short_id is a long digit string; anything else came from the wrong field.
+_SHORT_ID_RE = re.compile(r"^\d{4,}$")
+_PROFILE_HREF_RE = re.compile(r"/profile/(\d{4,})")
+# Where the site's account menu links to your own profile. Header/nav scoped only — the
+# page body is full of other players' profile links.
+_HEADER_PROFILE_SELECTORS = (
+    "header a[href*='/profile/']",
+    "nav a[href*='/profile/']",
+    "[class*='header'] a[href*='/profile/']",
+    "[class*='nav'] a[href*='/profile/']",
+)
+# Keys that carry the current user's id directly. ``sid`` is on Buckler's pageProps for
+# every render (it survives even the shell — see _SHELL_KEYS), which makes it the most
+# likely home of "who am I" and the first thing to try.
+_OWN_ID_KEYS = ("sid", "short_id", "shortId")
+# A dict holding one of the keys above is only "me" if it also carries one of these.
+_ME_MARKERS = ("own", "is_me", "isMe", "is_own", "me", "mine")
+
+
+def own_id_candidates(props: dict) -> list[str]:
+    """Ordered, de-duplicated short_id candidates for the logged-in user.
+
+    Two sources, most-trustworthy first:
+
+    1. ``pageProps.sid`` (and the same key one level into ``common``) — the top-level
+       identity slot, which cannot belong to anybody but the viewer.
+    2. a deep walk for a dict that pairs an id key with an explicit "this is me" marker.
+
+    Deliberately *not* included: any id merely sitting next to a ``fighter_id`` or
+    ``personal_info``, which the previous version accepted — on the home page those are
+    rankings and featured players, so it could hand back a stranger's id with total
+    confidence. Better to detect nothing and say so.
+    """
+    out: list[str] = []
+
+    def add(value: object) -> None:
+        text = "" if value is None else str(value).strip()
+        if _SHORT_ID_RE.match(text) and text not in out:
+            out.append(text)
+
     if not isinstance(props, dict):
-        return None
+        return out
+    add(props.get("sid"))
+    common = props.get("common")
+    if isinstance(common, dict):
+        for key in _OWN_ID_KEYS:
+            add(common.get(key))
+        # loginUser is Buckler's own name for the viewer — confirmed present in
+        # common (as {"flg": False}) on the logged-out static render.
+        for nested in ("loginUser", "login_user", "user", "userInfo", "user_info", "me"):
+            node = common.get(nested)
+            if isinstance(node, dict):
+                for key in _OWN_ID_KEYS:
+                    add(node.get(key))
+
     stack: list[Any] = [props]
     while stack:
         node = stack.pop()
         if isinstance(node, dict):
-            # Common shapes: {"common": {"user": {"short_id": ...}}}, {"user": {...}}, etc.
-            for key in ("short_id", "shortId"):
-                if key in node and isinstance(node.get("short_id", node.get("shortId")), (str, int)):
-                    # Only trust it if this node looks like a "me"/user node.
-                    if any(k in node for k in ("own", "is_me", "fighter_id", "personal_info")):
-                        return str(node.get(key))
+            if any(marker in node for marker in _ME_MARKERS):
+                for key in _OWN_ID_KEYS:
+                    add(node.get(key))
             stack.extend(node.values())
         elif isinstance(node, list):
             stack.extend(node)
-    return None
+    return out

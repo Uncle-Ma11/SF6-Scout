@@ -87,7 +87,9 @@ class ScoutTray(QObject):
         self._act_overlay = self._menu.addAction("Show/hide overlay card\tCtrl+Alt+O")
         self._act_overlay.triggered.connect(self.toggleOverlayRequested)
         self._menu.addSeparator()
-        self._menu.addAction("Quit").triggered.connect(self.quitRequested)
+        # "Exit" not "Quit": the Windows tray convention (µTorrent, qBittorrent, Steam,
+        # Discord all use Exit; Quit is the macOS idiom).
+        self._menu.addAction("Exit").triggered.connect(self.quitRequested)
         self._icon.setContextMenu(self._menu)
         self._icon.activated.connect(self._on_activated)
         self._icon.setToolTip(tooltip_text(self._state, None))
@@ -128,7 +130,7 @@ class ScoutTray(QObject):
         self._hide_notified = True
         self._icon.showMessage(
             "SF6 Live Scout is still running",
-            "Scouting continues from the tray; the overlay stays in-game. "
+            "The scout keeps working from the tray; the in-game overlay stays. "
             "Right-click the icon for controls.",
             QSystemTrayIcon.Information,
             4000,

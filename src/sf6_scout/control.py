@@ -51,6 +51,23 @@ _QSETTINGS = ("sf6-scout", "gui")
 _CORNERS = [("Top left", "TL"), ("Top right", "TR"),
             ("Bottom left", "BL"), ("Bottom right", "BR")]
 
+# QSettings key: False once the user ticks "Don't ask again" on the close prompt, after
+# which the X does the plain Windows thing (minimize to tray) with no dialog.
+_ASK_ON_CLOSE = "main/ask_on_close"
+
+
+def close_prompt_text(scouting: bool) -> str:
+    """Informative line for the close prompt — what actually happens, per current state.
+
+    Pure so it can be asserted directly (same reason as ``tray.tooltip_text``). It has to
+    branch: promising "scouting continues" when nothing has been started is simply false.
+    """
+    if scouting:
+        return ("Scouting continues and the in-game overlay stays; the tray icon brings "
+                "this window back.")
+    return ("The scout stays ready in the tray — its icon brings this window back, and "
+            "its menu can start scouting.")
+
 
 class QtLogBridge(QObject):
     """Bridges stdlib logging records onto the Qt main thread for the log view."""
@@ -92,6 +109,7 @@ class ControlWindow(QMainWindow):
         self._db = db
         self._settings = settings
         self._stat_boxes: list[QCheckBox] = []
+        self._scouting = False  # mirrors the worker state, for the close prompt's wording
         self.settings_page: SettingsPage | None = None
         # Set by the app when a system tray is available: the close button then hides
         # to the tray instead of quitting (quit lives in the tray menu).
@@ -322,32 +340,73 @@ class ControlWindow(QMainWindow):
         qs = QSettings(*_QSETTINGS)
         qs.setValue("main/geometry", self.saveGeometry())
         qs.setValue("main/tab", self._tabs.currentIndex())
-        if self.hide_to_tray_on_close:
-            event.ignore()
-            choice = self._ask_hide_or_quit()
-            if choice == "hide":
-                self.hide()
-                self.hideRequested.emit()  # lets the app show the one-time tray balloon
-            elif choice == "quit":
-                self.quitRequested.emit()
-            return  # Esc / dialog closed: stay open
-        super().closeEvent(event)
+        if not self.hide_to_tray_on_close:
+            super().closeEvent(event)
+            return
+        event.ignore()
+        if not qs.value(_ASK_ON_CLOSE, True, type=bool):
+            self._go_to_tray()
+            return
+        choice = self._ask_hide_or_quit()
+        if choice == "hide":
+            self._go_to_tray()
+        elif choice == "quit":
+            self.quitRequested.emit()
+        # Esc / dialog closed: stay open
+
+    def _go_to_tray(self) -> None:
+        self.hide()
+        self.hideRequested.emit()  # lets the app show the one-time tray balloon
+
+    def confirm_switch_account(self) -> bool:
+        """Signing out stops scouting and can't be undone without the new password."""
+        box = QMessageBox(self)
+        box.setWindowTitle("Switch Capcom ID")
+        box.setIcon(QMessageBox.Question)
+        box.setText("Sign out of the current Capcom ID?")
+        box.setInformativeText(
+            "Scouting stops and the saved session is cleared, so you'll need the other "
+            "account's email and password to continue. Your calibration and stat "
+            "selection are untouched.")
+        out = box.addButton("Sign out and switch", QMessageBox.AcceptRole)
+        box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(out)
+        box.exec()
+        return box.clickedButton() is out
 
     def _ask_hide_or_quit(self) -> str:
-        """Close-button dialog: keep scouting from the tray, or quit? -> 'hide' | 'quit' | ''."""
+        """Close-button dialog: keep running from the tray, or exit? -> 'hide'|'quit'|''.
+
+        Labels name the *outcome* ("Keep running") rather than the window mechanics — what
+        the user is deciding is whether the scout keeps working. "Exit" over "Quit" is the
+        Windows tray convention.
+        """
         box = QMessageBox(self)
         box.setWindowTitle("SF6 Live Scout")
         box.setIcon(QMessageBox.Question)
-        box.setText("Keep the scout running in the system tray, or quit?")
-        box.setInformativeText("Hidden, scouting continues and the in-game overlay "
-                               "stays; the tray icon brings this window back.")
-        hide_btn = box.addButton("Hide to tray", QMessageBox.AcceptRole)
-        quit_btn = box.addButton("Quit", QMessageBox.DestructiveRole)
+        box.setText("Keep the scout running in the system tray, or exit?")
+        box.setInformativeText(close_prompt_text(self._scouting))
+        keep_btn = box.addButton("Keep running", QMessageBox.AcceptRole)
+        exit_btn = box.addButton("Exit", QMessageBox.DestructiveRole)
         box.addButton(QMessageBox.Cancel)
-        box.setDefaultButton(hide_btn)
+        box.setDefaultButton(keep_btn)
+        # The local is LOAD-BEARING: PySide6 does not keep the checkbox alive across
+        # setCheckBox(), so `box.setCheckBox(QCheckBox(...))` with no Python reference
+        # gets garbage-collected and exec() dies with an access violation (verified
+        # 2026-07-26: 0xC0000005, reference held = fine). Never inline this.
+        remember = QCheckBox("Don't ask again")
+        remember.setToolTip("The close button will always keep the scout running in the "
+                            "tray. Exit stays on the tray icon's menu.")
+        box.setCheckBox(remember)
         box.exec()
         clicked = box.clickedButton()
-        return "hide" if clicked is hide_btn else "quit" if clicked is quit_btn else ""
+        choice = "hide" if clicked is keep_btn else "quit" if clicked is exit_btn else ""
+        # Only remembered for the non-destructive answer: a silent-exit X would kill a live
+        # session on a stray click, and "don't ask" conventionally means "just do the safe
+        # thing" — which the checkbox's tooltip states outright.
+        if remember.isChecked() and choice == "hide":
+            QSettings(*_QSETTINGS).setValue(_ASK_ON_CLOSE, False)
+        return choice
 
     # ---- logging bridge ---------------------------------------------------
     def attach_log_bridge(self, bridge: QtLogBridge) -> None:
@@ -356,6 +415,7 @@ class ControlWindow(QMainWindow):
     # ---- button intents ---------------------------------------------------
     def set_scouting(self, scouting: bool) -> None:
         """Sync START/Stop enablement — scouting can also start/stop from the tray."""
+        self._scouting = scouting
         self._btn_start.setEnabled(not scouting)
         self._btn_stop.setEnabled(scouting)
 

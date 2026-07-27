@@ -52,6 +52,7 @@ class SettingsPage(QWidget):
     settingsApplied = Signal(dict)   # {field_name: new_value}, changed fields only
     calibrateRequested = Signal()
     detectCfnRequested = Signal()
+    switchAccountRequested = Signal()
 
     def __init__(self, settings: Settings, parent=None):
         super().__init__(parent)
@@ -69,6 +70,14 @@ class SettingsPage(QWidget):
         self._pwd_show.setToolTip("Show/hide the password")
         self._pwd_show.toggled.connect(
             lambda on: self._pwd.setEchoMode(QLineEdit.Normal if on else QLineEdit.Password))
+        # Editing the fields above cannot switch accounts on its own: the signed-in
+        # session lives in a cookie, and nothing here clears it. This does.
+        self._btn_switch = QPushButton("Switch account…")
+        self._btn_switch.setToolTip(
+            "Sign out of the current Capcom ID and sign in as another one. Your CFN id "
+            "and Fighter name are re-read from the new account (they belong to it, not "
+            "to this app).")
+        self._btn_switch.clicked.connect(self.switchAccountRequested)
 
         # -- player ----------------------------------------------------------
         self._fighter = QLineEdit()
@@ -76,7 +85,9 @@ class SettingsPage(QWidget):
         self._cfn = QLineEdit()
         self._cfn.setPlaceholderText("your profile short id (for the poller)")
         self._btn_detect = QPushButton("Detect")
-        self._btn_detect.setToolTip("Read your CFN id from the logged-in session")
+        self._btn_detect.setToolTip(
+            "Read your CFN id — and your Fighter name with it — from the signed-in "
+            "account, then press APPLY to keep them")
         self._btn_detect.clicked.connect(self.detectCfnRequested)
         self._mode = QComboBox()
         self._mode.addItems(["rank", "casual", "hub"])
@@ -155,12 +166,17 @@ class SettingsPage(QWidget):
             ("Password", pwd_wrap, "capcom_password"),
         ]))
         acct_note = QLabel(
-            "Used to sign in to Buckler's for opponent stats. Stored locally in your "
-            ".env file (plain text) — never sent anywhere but Capcom. Leave blank to "
-            "sign in manually instead. After saving, press <b>Log in</b> on the SCOUT tab.")
+            "The account the scout reads Buckler's through — <b>required to launch</b>, "
+            "and asked for at startup. Saving it here means the sign-in gate goes "
+            "through by itself next launch. Stored locally in your .env file (plain "
+            "text) — never sent anywhere but Capcom. <b>Log in</b> on the SCOUT tab "
+            "re-signs in with what's here if the session ever expires mid-run.")
         acct_note.setProperty("muted", True)
         acct_note.setWordWrap(True)
-        root.addWidget(acct_note)
+        acct_row = QHBoxLayout()
+        acct_row.addWidget(acct_note, 1)
+        acct_row.addWidget(self._btn_switch, 0, Qt.AlignTop)
+        root.addLayout(acct_row)
 
         root.addWidget(AngledHeader("Player"))
         cfn_row = QHBoxLayout()
@@ -232,6 +248,7 @@ class SettingsPage(QWidget):
             "game_window_title": self._game_title.text().strip(),
         }
 
+    @Slot()
     def refresh_from_settings(self) -> None:
         s = self.settings
         self._email.setText(s.capcom_email or "")
@@ -283,9 +300,14 @@ class SettingsPage(QWidget):
         self._baseline = self.values()
         self.refresh_calibration_status()
 
-    @Slot(str)
-    def set_cfn_id(self, sid: str) -> None:
-        self._cfn.setText(sid)
+    @Slot(str, str)
+    def set_identity(self, short_id: str, fighter_name: str) -> None:
+        """Fill in what was read off the account. Blank means "not found" — and must not
+        wipe a value the user set by hand."""
+        if short_id:
+            self._cfn.setText(short_id)
+        if fighter_name:
+            self._fighter.setText(fighter_name)
 
     @Slot(str)
     def show_result(self, text: str) -> None:

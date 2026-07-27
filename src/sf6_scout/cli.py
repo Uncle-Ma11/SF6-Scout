@@ -1,9 +1,9 @@
 """Command-line entry point.
 
 Subcommands:
-  auth       log in once (headed, manual) and persist the session
+  auth       log in once and persist the session (optional — ``run`` gates on login)
   calibrate  drag region boxes over a screenshot; saves a calibration profile
-  run        launch the live scout (overlay + control window)
+  run        launch the live scout (Capcom ID sign-in, then overlay + control window)
   gui        launch the GUI only, offline (no browser/auth) — for layout & settings
   ocr-test   run the OCR pipeline on a still image (the M1 feasibility tool)
   purge      delete the local cache / session
@@ -37,12 +37,19 @@ def _make_ratelimiter(s: Settings) -> RateLimiter:
 
 # --------------------------------------------------------------------------- auth
 def cmd_auth(args: argparse.Namespace, s: Settings) -> int:
+    """Sign in from the terminal and persist the session.
+
+    ``run`` has its own sign-in gate, so this is for setup and scripted use: with
+    credentials in ``.env`` it signs in unattended, otherwise it opens the login page
+    for a manual sign-in (which persists a session without storing a password).
+    """
     from .session import BrowserSession
 
     session = BrowserSession(s, _make_ratelimiter(s), headless=False)
     session.start()
     try:
-        ok = session.ensure_authed(interactive=True)
+        has_creds = bool(s.capcom_email and s.capcom_password)
+        ok = session.ensure_authed(interactive=not has_creds)
         if not ok:
             print("Login was not completed.", file=sys.stderr)
             return 1
@@ -72,29 +79,36 @@ def cmd_calibrate(args: argparse.Namespace, s: Settings) -> int:
 
 # --------------------------------------------------------------------------- run
 def cmd_run(args: argparse.Namespace, s: Settings) -> int:
+    """Launch the live scout — behind the mandatory Capcom ID sign-in.
+
+    The gate comes first and owns the browser startup, so a Playwright or login problem
+    is a message in a themed window rather than a traceback, and nothing else (database
+    session, capture threads, tray) is built until there is an authed session to feed
+    them. Use ``sf6-scout gui`` for the offline, no-login layout preview.
+    """
     from PySide6.QtWidgets import QApplication
 
     from .app import ScoutApp
     from .db import Database
-    from .session import BrowserSession, SessionExpiredError
-
-    db = Database(s.db_path)
-    db.start_session(s.play_mode)
-    db.clear_other_sessions()
-
-    session = BrowserSession(s, _make_ratelimiter(s))
-    session.start()
-    try:
-        session.ensure_authed(interactive=False)
-        log.info("session authenticated")
-    except SessionExpiredError:
-        log.warning("not logged in — run `sf6-scout auth` first (or click Auth with SF6_HEADLESS=false)")
-
+    from .login import require_login
+    from .session import BrowserSession
     from .theme import apply_theme
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(True)
     apply_theme(app)
+
+    session = BrowserSession(s, _make_ratelimiter(s))
+    if not require_login(s, session):
+        session.stop()
+        print("Sign-in is required to run the scout — nothing was started.", file=sys.stderr)
+        return 1
+    log.info("session authenticated")
+
+    db = Database(s.db_path)
+    db.start_session(s.play_mode)
+    db.clear_other_sessions()
+
     scout = ScoutApp(s, db, session)
     scout.show()
     try:
@@ -128,6 +142,23 @@ class _OfflineSession:
 
     def whoami(self) -> str | None:
         return None
+
+    def own_id_candidates(self) -> list[str]:
+        return []
+
+    def sign_out(self) -> None:
+        pass
+
+    def _offline(self):
+        from .session import LoginResult
+
+        return LoginResult(False, "offline preview — no browser to sign in with")
+
+    def login_with_credentials(self, email: str, password: str, **_kw):
+        return self._offline()
+
+    def login_interactive(self, *_a, **_kw):
+        return self._offline()
 
 
 def cmd_gui(args: argparse.Namespace, s: Settings) -> int:
@@ -266,11 +297,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"sf6-scout {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("auth", help="log in once (headed, manual) and persist the session")
+    sub.add_parser("auth", help="log in once and persist the session "
+                                "(optional — `run` gates on sign-in)")
     pc = sub.add_parser("calibrate", help="set region boxes via a screenshot")
     pc.add_argument("--image", help="calibrate against a saved screenshot file "
                                     "instead of a live screen grab")
-    sub.add_parser("run", help="launch the live scout (overlay + control window)")
+    sub.add_parser("run", help="launch the live scout (Capcom ID sign-in, then the "
+                               "overlay + control window)")
     sub.add_parser("gui", help="launch the GUI only, offline (no browser/auth) — layout & settings test")
 
     po = sub.add_parser("ocr-test", help="run OCR on a still image (M1 feasibility tool)")

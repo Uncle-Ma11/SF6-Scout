@@ -367,6 +367,15 @@ def test_flatten_play_partial_on_unknown_schema():
     assert card.short_id == "X2"  # never throws
 
 
+def test_fetch_own_identity_reads_your_fighter_id():
+    """Your own display name comes from the same confirmed field as every opponent's,
+    so an account switch can re-derive it instead of leaving a wrong name behind."""
+    sess = _FakeSession({"profile/2761268143": _play_props()})
+    assert fetcher.fetch_own_identity(sess, "2761268143") == "Daigo"
+    # unknown/foreign shape: None rather than a wrong name
+    assert fetcher.fetch_own_identity(_FakeSession({}), "123") is None
+
+
 # --------------------------------------------------------------------------- resolver
 class _FakeSession:
     def __init__(self, pages: dict[str, dict]):
@@ -685,6 +694,30 @@ def test_controller_emits_detected_preview_before_resolve():
     db.close()
 
 
+def test_settings_page_identity_fill_and_switch_intent():
+    pytest.importorskip("PySide6", reason="settings page is a Qt widget")
+    from PySide6.QtWidgets import QApplication
+
+    from sf6_scout.settings_page import SettingsPage
+
+    _app = QApplication.instance() or QApplication([])  # noqa: F841 - lifetime
+    page = SettingsPage(Settings(_env_file=None, your_fighter_name="TypedByHand"))
+    # a detected id + name fills both fields (one lookup covers the whole identity)
+    page.set_identity("2761268143", "上手くなりたい")
+    assert page.values()["your_cfn_id"] == "2761268143"
+    assert page.values()["your_fighter_name"] == "上手くなりたい"
+    # a blank means "not found" and must never wipe what the user typed
+    page.set_identity("999", "")
+    assert page.values()["your_fighter_name"] == "上手くなりたい"
+    assert page.values()["your_cfn_id"] == "999"
+    # switching accounts is an explicit intent — editing the fields can't do it
+    fired: list[str] = []
+    page.switchAccountRequested.connect(lambda: fired.append("switch"))
+    page._btn_switch.click()
+    assert fired == ["switch"]
+    page.deleteLater()
+
+
 def test_control_window_constructs_and_syncs_scouting():
     # Construction smoke: catches wiring to removed widgets (the old hide button);
     # ControlWindow is otherwise never instantiated by the suite.
@@ -703,6 +736,16 @@ def test_control_window_constructs_and_syncs_scouting():
     assert win._btn_start.isEnabled() and not win._btn_stop.isEnabled()
     win.deleteLater()
     db.close()
+
+
+def test_close_prompt_text_matches_actual_state():
+    """The prompt must not promise "scouting continues" when nothing was started."""
+    pytest.importorskip("PySide6", reason="lives beside the control window")
+    from sf6_scout.control import close_prompt_text
+
+    assert "Scouting continues" in close_prompt_text(True)
+    idle = close_prompt_text(False)
+    assert "continues" not in idle and "stays ready" in idle
 
 
 def test_tray_tooltip_and_menu_state():
@@ -728,7 +771,9 @@ def test_tray_tooltip_and_menu_state():
     tray._act_start.trigger()  # disabled while scouting — must NOT fire
     tray.set_scouting(False)
     tray._act_start.trigger()
-    tray._menu.actions()[-1].trigger()  # Quit is the last action
+    exit_action = tray._menu.actions()[-1]
+    assert exit_action.text() == "Exit"  # Windows tray convention, not "Quit"
+    exit_action.trigger()
     assert fired == ["start", "quit"]
     tray.set_opponent({"name": "HUNG"})
     tray.set_state("IN-MATCH")
@@ -766,6 +811,220 @@ def test_hide_browser_config_defaults():
     # Headless can never work against Buckler's WAF — headed+hidden is the default.
     assert s.headless is False
     assert s.hide_browser is True
+
+
+# --------------------------------------------------------------------------- login gate
+def test_is_login_url_treats_capcom_mypage_as_signed_in():
+    """Regression: cid.capcom.com/ja/mypage/ is where a SUCCESSFUL login lands.
+
+    It shares the host with the login form, so a host-only check called it "still logging
+    in", the finalize hop that mints buckler_id never fired, and every credential login
+    hung until timeout with the browser window stuck on screen.
+    """
+    from sf6_scout.session import BrowserSession
+
+    is_login = BrowserSession._is_login_url
+    assert not is_login("https://cid.capcom.com/ja/mypage/")
+    assert not is_login("https://cid.capcom.com/en/mypage")
+    # the login flow itself still reads as login
+    assert is_login("https://cid.capcom.com/ja/login/?guidedBy=web")
+    assert is_login("https://auth.cid.capcom.com/oauth/authorize?x=1")
+    # Buckler's own pages never count (the /login clause must not catch them)
+    assert not is_login("https://www.streetfighter.com/6/buckler/")
+    assert not is_login("https://www.streetfighter.com/6/buckler/profile/123/play")
+    assert not is_login("")
+
+
+def test_own_id_candidates_never_returns_a_stranger():
+    """Which pageProps field holds *your* short_id is unconfirmed, so several are offered
+    and the caller validates. The hard rule: only "me"-shaped sources, because the home
+    page is full of other players' ids and adopting one silently is the worst outcome."""
+    from sf6_scout.session import own_id_candidates
+
+    # the top-level identity slot wins, then common.loginUser (Buckler's own name for the
+    # viewer), then common.user, then a me-marked node
+    props = {
+        "sid": "2761268143",
+        "common": {"loginUser": {"short_id": 3000000009}, "user": {"short_id": 3000000001}},
+        "panel": {"is_me": True, "short_id": "3000000002"},
+    }
+    assert own_id_candidates(props) == [
+        "2761268143", "3000000009", "3000000001", "3000000002"]
+    # the logged-out static home render: loginUser carries no id, so nothing is claimed
+    assert own_id_candidates({"common": {"loginUser": {"flg": False}}}) == []
+    # rankings/featured players: an id beside fighter_id or personal_info is NOT mine
+    rankings = {"fighter_banner_list": [
+        {"personal_info": {"fighter_id": "SomeoneElse", "short_id": 1234567890}},
+        {"fighter_id": "AlsoNotMe", "short_id": 1234567891},
+    ]}
+    assert own_id_candidates(rankings) == []
+    # junk shapes: no ids, no crash
+    assert own_id_candidates({"sid": "", "common": {"sid": "abc"}}) == []
+    assert own_id_candidates({"sid": 12}) == []          # too short to be a short_id
+    assert own_id_candidates({}) == [] and own_id_candidates(None) == []
+
+
+def test_login_page_signal_separates_rejection_from_human_step():
+    from sf6_scout.session import login_page_signal
+
+    # a real rejection: surfaced (whitespace collapsed) so the gate can explain itself
+    assert login_page_signal("  The email or password\n is incorrect. ") == (
+        "reject", "The email or password is incorrect.")
+    # human-in-the-loop steps must NOT end the wait — they reveal the window instead
+    for text in ("Please complete the CAPTCHA",
+                 "Enter the verification code we emailed you",
+                 "認証コードを入力してください"):
+        assert login_page_signal(text) == ("human", "")
+    # empty / too-short / whole-page scrapes are not usable messages
+    for text in ("", None, "x", "e" * 301):
+        assert login_page_signal(text) == (None, "")
+
+
+class _FakeLoginSession:
+    """Stands in for BrowserSession in the login gate (no Playwright, no network)."""
+
+    def __init__(self, authed=False, result=None, start_error=None):
+        from sf6_scout.session import LoginResult
+
+        self.authed = authed
+        self.result = result if result is not None else LoginResult(True, "signed in")
+        self.start_error = start_error
+        self.calls: list = []
+
+    def start(self) -> None:
+        self.calls.append("start")
+        if self.start_error:
+            raise RuntimeError(self.start_error)
+
+    sign_out_error: str | None = None
+
+    def sign_out(self) -> None:
+        self.calls.append("sign_out")
+        if self.sign_out_error:
+            from sf6_scout.session import BrowserBusyError
+
+            raise BrowserBusyError(self.sign_out_error)
+        self.authed = False
+
+    def is_authed(self) -> bool:
+        return self.authed
+
+    def login_with_credentials(self, email, password, **_kw):
+        self.calls.append(("credentials", email, password))
+        return self.result
+
+    def login_interactive(self, *_a, **_kw):
+        self.calls.append("interactive")
+        return self.result
+
+
+def test_login_gate_paths(monkeypatch):
+    """The three ways in, plus the two ways the gate refuses to let the app launch."""
+    pytest.importorskip("PySide6", reason="the login gate is a Qt dialog")
+    from PySide6.QtWidgets import QApplication
+
+    from sf6_scout import login as login_mod
+    from sf6_scout.session import LoginResult
+
+    _clear_sf6_env(monkeypatch)
+    _app = QApplication.instance() or QApplication([])  # noqa: F841 - lifetime
+
+    # .env must never be touched by the suite: record what would have been written.
+    saved: list[dict] = []
+
+    def _fake_save(changes, env_path=None):
+        saved.append(dict(changes))
+        return Settings(_env_file=None, **changes), None
+
+    monkeypatch.setattr(login_mod.settings_store, "save_changes", _fake_save)
+
+    class _SyncDialog(login_mod.LoginDialog):
+        """Runs the worker bodies inline, so signal -> slot is synchronous here."""
+
+        def _run(self, fn, *args):
+            fn(*args)
+
+    # 1. a still-valid saved session: signed in without the form ever being used
+    sess = _FakeLoginSession(authed=True)
+    dlg = _SyncDialog(Settings(_env_file=None), sess)
+    assert sess.calls == ["start"] and not saved
+    assert "restored" in dlg._status.text()
+    dlg.deleteLater()
+
+    # 2. saved credentials: submitted unattended, and re-saved on success
+    s = Settings(_env_file=None, capcom_email="me@example.com", capcom_password="pw")
+    sess = _FakeLoginSession()
+    dlg = _SyncDialog(s, sess)
+    assert sess.calls == ["start", ("credentials", "me@example.com", "pw")]
+    assert saved == [{"capcom_email": "me@example.com", "capcom_password": "pw"}]
+    dlg.deleteLater()
+    saved.clear()
+
+    # 3. nothing saved: the form waits, and LOG IN needs BOTH fields
+    sess = _FakeLoginSession()
+    dlg = _SyncDialog(Settings(_env_file=None), sess)
+    assert sess.calls == ["start"] and not dlg._busy
+    assert not dlg._btn_login.isEnabled()
+    dlg._email.setText("player@example.com")
+    assert not dlg._btn_login.isEnabled()      # email alone is not enough
+    dlg._pwd.setText("hunter2")
+    assert dlg._btn_login.isEnabled()
+    # opting out of Remember clears any stored pair instead of saving this one
+    dlg._remember.setChecked(False)
+    dlg._on_login_clicked()
+    assert sess.calls[-1] == ("credentials", "player@example.com", "hunter2")
+    assert saved == [{"capcom_email": None, "capcom_password": None}]
+    assert dlg._settings.capcom_password.get_secret_value() == "hunter2"  # live, not stored
+    dlg.deleteLater()
+    saved.clear()
+
+    # 4. rejected credentials: the reason is shown, the form comes back, nothing saved
+    sess = _FakeLoginSession(result=LoginResult(False, "Capcom says: password incorrect"))
+    dlg = _SyncDialog(Settings(_env_file=None, capcom_email="a@b.c", capcom_password="bad"), sess)
+    assert not dlg._busy and not saved
+    assert dlg._status.text() == "Capcom says: password incorrect"
+    assert dlg._status.property("danger") is True
+    # the browser-window fallback stays available for exactly this situation — and a
+    # sign-in that succeeds there must NOT store the pair Capcom just rejected
+    sess.result = LoginResult(True, "signed in")
+    dlg._on_manual_clicked()
+    assert sess.calls[-1] == "interactive"
+    assert not saved
+    dlg.deleteLater()
+
+    # 5. the browser never starts: both sign-in paths are dead ends, so is the launch
+    sess = _FakeLoginSession(start_error="chromium missing")
+    dlg = _SyncDialog(Settings(_env_file=None), sess)
+    assert "chromium missing" in dlg._status.text()
+    assert not dlg._btn_login.isEnabled() and not dlg._btn_manual.isEnabled()
+    dlg.deleteLater()
+
+    # 6. switch mode: signs the old account out, and must NOT auto-submit its saved
+    # credentials (that would just sign the same account back in)
+    s = Settings(_env_file=None, capcom_email="old@example.com", capcom_password="old")
+    sess = _FakeLoginSession(authed=True)
+    dlg = _SyncDialog(s, sess, switch_account=True)
+    assert sess.calls == ["start", "sign_out"]
+    assert dlg._email.text() == "" and dlg._pwd.text() == ""   # nothing prefilled
+    assert not dlg._busy and not dlg._btn_login.isEnabled()
+    assert "Signed out" in dlg._status.text()
+    assert not saved
+    dlg.deleteLater()
+
+    # 7. sign-out refused (browser thread busy): BOTH sign-in paths stay locked, because
+    # either one would put the user back into the account they're trying to leave — and
+    # typing credentials must not quietly re-enable LOG IN
+    sess = _FakeLoginSession(authed=True)
+    sess.sign_out_error = "the browser is still busy with an earlier request"
+    dlg = _SyncDialog(Settings(_env_file=None), sess, switch_account=True)
+    assert dlg._blocked and not dlg._busy
+    assert "could not sign out" in dlg._status.text()
+    dlg._email.setText("new@example.com")
+    dlg._pwd.setText("pw")
+    assert not dlg._btn_login.isEnabled() and not dlg._btn_manual.isEnabled()
+    dlg._on_login_clicked()                      # even a forced click is a no-op
+    assert sess.calls == ["start", "sign_out"]   # never attempted a login
+    dlg.deleteLater()
 
 
 def test_winctl_graceful_on_bad_input():
