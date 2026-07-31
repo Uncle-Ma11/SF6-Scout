@@ -704,6 +704,41 @@ def test_resolver_recovers_truncated_name_with_damaged_tail():
     assert res.ok and res.short_id == "TMRW" and res.method == "rating-match"
 
 
+def test_candidate_queries_survive_a_separator_the_ocr_got_wrong():
+    """PaddleOCR decides for itself whether to emit a space — live 2026-07-31 it returned
+    '9 Graves' with one and 'IraqLobster' without, both one fragment at conf >= 0.98. A
+    dropped space splits the real name in two, so every query spanning it misses; a word
+    token lies wholly on one side and the substring search still finds it."""
+    q = resolver.candidate_queries
+    # The live miss. Before the token queries, NONE of these was a substring of the
+    # real name, so all four searches came back empty.
+    queries = q("IraqLobster")
+    assert "Lobster" in queries and "Iraq" in queries
+    assert any(x.lower() in "iraq lobster" for x in queries)
+    assert queries[0] == "IraqLobster" and queries.index("Lobster") == 2  # after the read
+    # The reverse damage — a spurious space — splits the same way.
+    assert "くなりたい" in q("上手 くなりたい")
+    # A leading glyph picked up from the platform icon leaves the tail token clean.
+    assert "Lodge" in q("FFrogLodge")
+    # A clean name costs nothing extra: its own token is the read, and dedupes.
+    assert q("Bobette") == ["Bobette", "Bobett"]
+    assert q("9 Graves") == ["9 Graves", "9 Grave", "Graves"]
+    # Sub-minimum tokens are still dropped (the endpoint needs 4 chars).
+    assert all(len(x) >= 4 for x in q("A B Cd Efgh"))
+
+
+def test_resolver_recovers_a_name_whose_space_the_ocr_dropped():
+    # End to end for the live case: only a query on one side of the missing space finds
+    # the player, and the separator-insensitive gate then accepts them.
+    hit = {"fighter_banner_list": [
+        {"short_id": "2221305656", "fighter_id": "Iraq Lobster", "master_rating": 1658}]}
+    sess = _FakeSession({"fighter_id=Lobster&": hit})   # every other query -> {}
+    res = resolver.resolve(
+        sess, OcrResult(name="IraqLobster", rating=1658, rating_kind="MR",
+                        name_confidence=1.0), Settings(rating_match_tolerance=25))
+    assert res.ok and res.short_id == "2221305656"
+
+
 def test_resolver_window_query_is_strict_on_names():
     # A retry-window query must never latch onto a stranger the window happens to match.
     empty = {"fighter_banner_list": []}

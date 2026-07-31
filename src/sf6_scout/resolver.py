@@ -21,6 +21,7 @@ MR/LP tolerance and, for retry queries, by requiring the fuzzy name hit.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from . import extract as ex
@@ -186,17 +187,40 @@ def _name_hit(candidate: str | None, ocr_name: str | None) -> bool:
     return len(ca) > len(ob) and edit_distance(ca[: len(ob)], ob, cap=limit) <= limit
 
 
+# Where a name can gain or lose a separator without the OCR noticing. The recogniser
+# decides for itself whether to emit a space: live 2026-07-31 it returned "9 Graves"
+# with one and "IraqLobster" without, both as a single fragment at conf >= 0.98, so
+# there is no gap left in the geometry to recover. Splitting here yields a query lying
+# wholly on ONE side of the doubt, which a substring search still matches.
+_TOKEN_BOUNDARY_RE = re.compile(
+    r"[\s_\-.·]+"                                  # a separator that IS there
+    r"|(?<=[a-z0-9])(?=[A-Z])"                     # camelCase -> camel | Case
+    r"|(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])"    # letter <-> digit hand-off
+)
+
+
 def candidate_queries(name: str) -> list[str]:
     """Ordered search-query ladder for a possibly-damaged OCR name.
 
     The fixed-width VS-screen crop damages glyph *edges*: the last character can lose
     its right side (G reads as C) and thin separators can be mangled. A server-side
     substring search only misses when the damage sits inside the query, so after the
-    full read we retry with substrings that dodge it: the read minus the suspect tail
-    glyph, then an 8-char tail window and head window (each skipping the outermost
-    char on its far side). Everything under the 4-char search minimum is dropped.
+    full read we retry with substrings that dodge it.
+
+    Separators are their own failure, and a nastier one: a dropped space is invisible in
+    the read but splits the true name in two, so *every* query spanning it misses — live
+    2026-07-31, ``Iraq Lobster`` read as ``IraqLobster`` and all four queries came back
+    empty, though the player was found 90s later by the poller. The word tokens go next
+    in the ladder because they beat the blind windows whenever a separator is at fault:
+    ``Lobster`` is a substring of the real name and the windows can never be. They cost
+    nothing on a clean read — the tokens of an unbroken name dedupe against it.
+
+    Everything under the 4-char search minimum is dropped.
     """
     raw = [name, name[:-1]]
+    # Longest first: the more specific the token, the fewer candidates come back.
+    tokens = sorted((t for t in _TOKEN_BOUNDARY_RE.split(name) if t), key=len, reverse=True)
+    raw.extend(tokens[:2])
     if len(name) >= 10:
         raw.append(name[-9:-1])
         raw.append(name[1:9])
