@@ -1145,6 +1145,38 @@ def test_own_id_candidates_never_returns_a_stranger():
     assert own_id_candidates({}) == [] and own_id_candidates(None) == []
 
 
+def test_own_id_from_profile_page():
+    """Buckler's home page stopped publishing the signed-in user's id (2026-07-31), which
+    left a fresh install unable to learn its own. The account's own profile page still
+    shows it, three ways over."""
+    from sf6_scout.session import own_id_from_profile_page as from_page
+
+    auth_url = "https://www.streetfighter.com/6/buckler/profile/auth"
+    # 1. the landed URL, if /profile/auth redirects — no parsing, no language
+    assert from_page(
+        "https://www.streetfighter.com/6/buckler/profile/2761268143", "", []) == "2761268143"
+    # 2. the line printed on the page, as a human reads it
+    page = ("Profile\nRenownedGrandDemon\nPC 上手くなりたい\n"
+            "User Code:2761268143\nShoryuken moves are tough")
+    assert from_page(auth_url, page, []) == "2761268143"
+    assert from_page(auth_url, "ユーザーコード：2761268143", []) == "2761268143"
+    assert from_page(auth_url, "user code 2761268143", []) == "2761268143"
+    # 3. what this page's own tabs agree on, when there is no text to read
+    tabs = ["/6/buckler/profile/2761268143/play",
+            "/6/buckler/profile/2761268143/battlelog/rank",
+            "/6/buckler/profile/999999/play"]          # a passer-by, mentioned once
+    assert from_page(auth_url, "", tabs) == "2761268143"
+    # ...but agreement means agreement: a tie or a single mention proves nothing, and
+    # guessing here would adopt a stranger's identity as your own.
+    assert from_page(auth_url, "", ["/6/buckler/profile/111111/play"]) is None
+    assert from_page(auth_url, "", ["/profile/111111/a", "/profile/222222/b",
+                                    "/profile/111111/c", "/profile/222222/d"]) is None
+    # the placeholder the 2026-07-31 render actually serves is not an id
+    assert from_page(auth_url, "", ["/6/buckler/profile/auth",
+                                    "/6/buckler/profile/0/avatar?room=1"]) is None
+    assert from_page("", "", []) is None and from_page(None, None, None) is None
+
+
 def test_login_page_signal_separates_rejection_from_human_step():
     from sf6_scout.session import login_page_signal
 

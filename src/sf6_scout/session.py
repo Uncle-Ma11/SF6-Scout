@@ -19,6 +19,7 @@ import queue
 import re
 import threading
 import time
+from collections import Counter
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
@@ -531,11 +532,19 @@ class BrowserSession:
         for sid in self._own_ids_from_header():
             if sid not in found:
                 found.append(sid)
+        if not found:
+            # The home page has stopped carrying an id at all, so go where a human would
+            # go to read it: the account's own profile page. Only on failure here, so a
+            # render that *does* publish an id still costs a single navigation.
+            log.info("no id on the home page — reading it off your profile page instead")
+            for sid in self._own_ids_from_profile_page():
+                if sid not in found:
+                    found.append(sid)
         if found:
             log.info("own short_id candidates: %s", found)
         else:
-            log.warning("could not find your short_id on Buckler's home page "
-                        "(pageProps keys: %s, loginUser: %s)",
+            log.warning("could not find your short_id on Buckler's home page or your "
+                        "profile page (home pageProps keys: %s, loginUser: %s)",
                         sorted(props) if isinstance(props, dict) else props,
                         (props.get("common") or {}).get("loginUser")
                         if isinstance(props, dict) else None)
@@ -589,19 +598,62 @@ class BrowserSession:
             self._page.wait_for_timeout(500)
 
     def _page_profile_hrefs(self) -> list[str]:  # browser thread
-        """Every /profile/ link on the page — diagnostics only, NOT candidates."""
+        """Every /profile/ link on the page."""
         try:
             return self._page.eval_on_selector_all(
                 "a[href*='/profile/']", "els => els.map(e => e.getAttribute('href') || '')") or []
         except Exception:  # noqa: BLE001
             return []
 
+    def _page_text(self) -> str:  # browser thread
+        try:
+            return self._page.eval_on_selector("body", "el => el.innerText") or ""
+        except Exception:  # noqa: BLE001 - a probe over markup we don't control
+            return ""
+
+    def _own_ids_from_profile_page(self, wait_s: float = 8.0) -> list[str]:  # browser thread
+        """Read the signed-in account's own short_id off its own profile page.
+
+        The home page stopped carrying an id at all (2026-07-31: pageProps ``{}`` and a
+        placeholder ``/profile/0/`` in the account menu), which left a fresh install with
+        no way to learn its own id but to copy it out of a URL by hand. The profile page
+        behind the menu's "Profile" link still shows it — see
+        :func:`own_id_from_profile_page` for the three ways it is read.
+
+        Polled, because the page hydrates client-side: a single scan straight after
+        ``domcontentloaded`` would usually find an empty shell.
+        """
+        try:
+            self.rate.check()
+            self.rate.pace()
+            self._page.goto(BUCKLER_OWN_PROFILE, wait_until="domcontentloaded")
+        except SessionExpiredError:
+            raise
+        except Exception as e:  # noqa: BLE001 - one more source, not the only one
+            log.warning("could not open your profile page (%s): %s", BUCKLER_OWN_PROFILE, e)
+            return []
+        if self._is_login_url(self._page.url):
+            raise SessionExpiredError("redirected to login while reading your profile page")
+
+        deadline = time.monotonic() + wait_s
+        while True:
+            sid = own_id_from_profile_page(
+                self._page.url, self._page_text(), self._page_profile_hrefs())
+            if sid:
+                log.info("own short_id from your profile page: %s (at %s)", sid, self._page.url)
+                return [sid]
+            if time.monotonic() >= deadline:
+                return []
+            self._page.wait_for_timeout(500)
+
     def _dump_whoami(self, props: dict) -> None:
         """Save what the page actually returned, so the own-id path can be found offline.
 
-        Includes the rendered header and every profile link: if the identity isn't in
-        pageProps it is probably in the markup, and this is the only way to see either
-        without a live signed-in session. Never fatal.
+        Includes the rendered header, every profile link and the page's visible text: if
+        the identity isn't in pageProps it is probably in the markup or printed on the
+        face of the page, and this is the only way to see any of it without a live
+        signed-in session. ``url`` says which page this describes — by the time the
+        lookup gives up, that is the profile page, not the home page. Never fatal.
         """
         try:
             header_html = ""
@@ -612,8 +664,9 @@ class BrowserSession:
                 pass
             payload = {
                 "url": self._page.url,
-                "page_props": props,
+                "home_page_props": props,
                 "profile_hrefs": self._page_profile_hrefs(),
+                "page_text": self._page_text()[:8000],
                 "header_html": header_html[:20000],
             }
             out = self.settings.data_dir / "debug"
@@ -820,6 +873,17 @@ class BrowserSession:
 # A CFN short_id is a long digit string; anything else came from the wrong field.
 _SHORT_ID_RE = re.compile(r"^\d{4,}$")
 _PROFILE_HREF_RE = re.compile(r"/profile/(\d{4,})")
+# The account menu's own "Profile" link — present even in the 2026-07-31 render, where it
+# is the *only* profile link that isn't a placeholder. It leads to the signed-in user's
+# own page, which prints the id on its face as "User Code: NNNNNNNNNN".
+BUCKLER_OWN_PROFILE = f"{BUCKLER_BASE}/profile/auth"
+# That line, in the languages Buckler's serves it in. The colon may be full-width.
+_USER_CODE_RE = re.compile(
+    r"(?:user\s*code|ユーザーコード|用户编码|使用者編碼|사용자\s*코드"
+    r"|c[óo]digo\s*de\s*usuario|code\s*utilisateur|benutzercode)"
+    r"\s*[:：]?\s*(\d{4,})",
+    re.IGNORECASE,
+)
 # Where the site's account menu links to your own profile. Header/nav scoped only — the
 # page body is full of other players' profile links.
 _HEADER_PROFILE_SELECTORS = (
@@ -883,3 +947,39 @@ def own_id_candidates(props: dict) -> list[str]:
         elif isinstance(node, list):
             stack.extend(node)
     return out
+
+
+def own_id_from_profile_page(url: str, text: str, hrefs) -> str | None:
+    """The signed-in user's short_id from their *own* profile page, or None.
+
+    Three readings of the same page, most trustworthy first:
+
+    1. **the URL we landed on.** ``/profile/auth`` is the account menu's own "Profile"
+       link; if it redirects to ``/profile/<id>`` the address answers the question
+       outright, in any language and with nothing to parse.
+    2. **the visible "User Code: NNNNNNNNNN" line.** The id is printed on the face of
+       the page, which is where a human reads it from.
+    3. **what the page's own links agree on.** Every tab (Battle Log, Play Data…) points
+       at the profile being displayed, so the id they share is this page's. A strict
+       plurality is required — at least two links and no tie — because a page that also
+       lists opponents must not be allowed to hand back a passer-by.
+
+    None of this is trusted by itself: the caller confirms a candidate by fetching its
+    profile (``fetcher.detect_identity``), so a wrong guess costs a request, not an
+    identity.
+    """
+    landed = _PROFILE_HREF_RE.search(url or "")
+    if landed:
+        return landed.group(1)
+    code = _USER_CODE_RE.search(text or "")
+    if code:
+        return code.group(1)
+    ids = [m.group(1) for h in (hrefs or ())
+           if (m := _PROFILE_HREF_RE.search(h or ""))]
+    if not ids:
+        return None
+    ranked = Counter(ids).most_common(2)
+    top, count = ranked[0]
+    if count < 2 or (len(ranked) > 1 and ranked[1][1] == count):
+        return None  # one mention, or a tie — that is not agreement
+    return top

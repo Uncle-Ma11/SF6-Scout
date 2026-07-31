@@ -194,15 +194,22 @@ throw) and centralised constants. Confirm each in a logged-in **headed** browser
       are excluded on purpose**: on the home page those are rankings, so accepting one
       would adopt a stranger. When nothing is found the home pageProps is dumped to
       `data/debug/whoami-<ts>.json` — that dump is how this path gets confirmed, since it
-      can't be reproduced without a live logged-in session. **As of 2026-07-31 discovery
-      finds nothing at all** (dump `whoami-20260731-142503.json`): home pageProps is `{}`
-      and the only profile links on the page are `/profile/auth` and a placeholder
-      `/profile/0/…`, so there is no id to scrape. Following `/profile/auth`, which is the
-      site's own "my profile" link, is the untried lead. Meanwhile the id already on file
-      carries the whole flow: `detect_identity(known=…)` uses it as the fast path (one
-      request, no navigation), so discovery only has to work on a first run. Fallback:
-      set `SF6_YOUR_CFN_ID` by hand (it's the number in your profile URL); the Fighter
-      name then follows from the confirmed `personal_info.fighter_id` field
+      can't be reproduced without a live logged-in session. **As of 2026-07-31 the home
+      page carries no id at all** (dump `whoami-20260731-142503.json`): pageProps is `{}`
+      and its only profile links are `/profile/auth` and a placeholder `/profile/0/…`.
+      So when the home page comes up empty the lookup now goes where a human would —
+      `/profile/auth`, the account menu's own "Profile" link, which is the signed-in
+      user's page and prints the id on its face as `User Code: NNNNNNNNNN`.
+      `session.own_id_from_profile_page` reads it three ways, most trustworthy first:
+      the URL landed on (if `/profile/auth` redirects to `/profile/<id>`, no parsing and
+      no language), then that `User Code` line, then the id this page's own tabs agree
+      on — requiring a strict plurality, since a page that also lists opponents must not
+      hand back a passer-by. Every candidate is still confirmed by fetching its profile,
+      so a wrong guess costs a request rather than an identity. Once an id is on file
+      none of this runs again: `detect_identity(known=…)` uses it as the fast path (one
+      request, no navigation). Fallback: set `SF6_YOUR_CFN_ID` by hand (it's the number
+      in your profile URL, and the `User Code` on your profile page); the Fighter name
+      then follows from the confirmed `personal_info.fighter_id` field
       (`fetcher.fetch_own_identity`).
 
 **Confirmed live:**
