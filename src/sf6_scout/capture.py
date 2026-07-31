@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -75,23 +76,74 @@ class Capturer:
 
 
 class _DxcamCapturer(Capturer):
-    def __init__(self) -> None:
-        import dxcam  # lazy, Windows-only
+    """dxcam frames, sharing the one camera this process is allowed to have.
 
-        self._cam = dxcam.create(output_color="BGR")
-        if self._cam is None:
-            raise RuntimeError("dxcam.create() returned None (no Desktop Duplication device)")
+    dxcam hands out a **singleton** per (device, output, backend): a second
+    ``dxcam.create()`` logs "instance already exists" and returns the *first* camera
+    rather than a new one. So two independent users — the scouting loop and the
+    screenshot behind the Calibrate dialog — end up holding the same object, and
+    whichever calls ``release()`` first invalidates it for the other. That is exactly how
+    opening Calibrate during a live scout killed the capture loop mid-grab
+    ("DXCamera has been released and cannot be reused", live 2026-07-31).
+
+    Ownership is therefore counted here rather than assumed: every capturer takes a
+    share, and the camera is released only when the **last** one closes. Grabs are
+    serialised for the same reason — one duplicator pulled from two threads at once is
+    not something dxcam promises to survive.
+    """
+
+    _lock = threading.RLock()          # guards the shared camera + its user count
+    _cam = None                        # the process-wide DXCamera, or None
+    _users = 0
+
+    def __init__(self) -> None:
+        with _DxcamCapturer._lock:
+            _DxcamCapturer._acquire()
+            _DxcamCapturer._users += 1
+        self._closed = False
         self._last: np.ndarray | None = None
 
+    @classmethod
+    def _acquire(cls):
+        """Return the shared camera, creating one if there isn't a usable one. Locked."""
+        cam = cls._cam
+        # getattr: stock dxcam has no is_released — there, a camera is never not-usable.
+        if cam is not None and not getattr(cam, "is_released", False):
+            return cam
+        import dxcam  # lazy, Windows-only
+
+        if cam is not None:
+            # Released behind our back (dxcam's own teardown paths can do this). Nothing
+            # can revive it, so drop it and start over rather than raise at every grab.
+            log.warning("the shared DXCamera was released elsewhere — recreating it")
+        cam = dxcam.create(output_color="BGR")
+        if cam is None:
+            raise RuntimeError("dxcam.create() returned None (no Desktop Duplication device)")
+        cls._cam = cam
+        return cam
+
     def grab(self) -> np.ndarray | None:
-        frame = self._cam.grab()  # None when the frame hasn't changed since last grab
+        with _DxcamCapturer._lock:
+            if self._closed:
+                return self._last
+            # None when the frame hasn't changed since the last grab.
+            frame = _DxcamCapturer._acquire().grab()
         if frame is not None:
             self._last = frame
         return self._last
 
     def close(self) -> None:
+        with _DxcamCapturer._lock:
+            if self._closed:
+                return
+            self._closed = True
+            _DxcamCapturer._users -= 1
+            if _DxcamCapturer._users > 0:
+                return  # somebody else is still capturing — releasing would break them
+            cam, _DxcamCapturer._cam = _DxcamCapturer._cam, None
         try:
-            self._cam.release()
+            if cam is not None:
+                cam.release()
         except Exception:  # noqa: BLE001 - best-effort teardown
             pass
 

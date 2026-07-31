@@ -213,6 +213,15 @@ throw) and centralised constants. Confirm each in a logged-in **headed** browser
   invisible automatically (`SF6_HIDE_BROWSER`, default on): launched off-screen, no
   taskbar/Alt-Tab entry, parked minimized, auto-revealed only for manual login
   (CAPTCHA/2FA). Set `SF6_HIDE_BROWSER=false` to watch it while debugging.
+- **dxcam hands out one camera per output, not one per caller** (live 2026-07-31):
+  `dxcam.create()` is a *singleton* — a second call logs "DXCamera instance already
+  exists … returning existing instance" and hands back the first camera. So the scouting
+  loop and the screenshot behind the Calibrate dialog (`grab_once`) held the same object,
+  and the screenshot's `close()` released it out from under the loop: `RuntimeError:
+  DXCamera has been released and cannot be reused` on the very next `grab()`, crashing
+  the capture loop mid-scout. `_DxcamCapturer` now counts users of the shared camera and
+  releases it only when the last one closes, serialises grabs (one duplicator, two
+  threads), and recreates the camera if it is ever released behind its back.
 - **Edge-glyph damage on the name crop** (live 2026-07-24): the crop used to cut at the
   text baseline, so a baseline-hanging `_` could vanish (`MiR_BlitZKrieG` →
   `MiRBlitZKrieG` at conf 1.0) — fixed by extending the name boxes 18px down (0/40

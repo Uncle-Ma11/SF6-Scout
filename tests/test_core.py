@@ -206,6 +206,91 @@ def test_pick_opponent_single_side_and_empty():
     assert pick_opponent({"left": None, "right": None}) is None
 
 
+# --------------------------------------------------------------------------- capture backend
+class _FakeDxCam:
+    """Stands in for a DXCamera, including the released-and-cannot-be-reused rule."""
+
+    def __init__(self):
+        self.is_released = False
+
+    def grab(self):
+        if self.is_released:
+            raise RuntimeError("DXCamera has been released and cannot be reused.")
+        return "frame"
+
+    def release(self):
+        self.is_released = True
+
+
+def _fake_dxcam_module(created: list):
+    """A dxcam whose create() is a singleton per output, exactly like the real one."""
+    import types
+
+    def create(**_kw):
+        if created and not created[-1].is_released:
+            return created[-1]          # the real dxcam warns and hands back this one
+        created.append(_FakeDxCam())
+        return created[-1]
+
+    module = types.ModuleType("dxcam")
+    module.create = create
+    return module
+
+
+def test_dxcam_capturer_shares_the_singleton_and_releases_on_the_last_close(monkeypatch):
+    """Live 2026-07-31: opening Calibrate mid-scout killed the capture loop.
+
+    dxcam.create() returns ONE camera per output, so the calibration screenshot and the
+    scouting loop hold the same object; the screenshot's close() released it and the
+    loop's next grab() raised "DXCamera has been released". Closing a capturer may only
+    release the camera when nobody else is still holding it.
+    """
+    import sys
+
+    from sf6_scout.capture import _DxcamCapturer
+
+    created: list = []
+    monkeypatch.setitem(sys.modules, "dxcam", _fake_dxcam_module(created))
+    monkeypatch.setattr(_DxcamCapturer, "_cam", None)
+    monkeypatch.setattr(_DxcamCapturer, "_users", 0)
+
+    loop = _DxcamCapturer()                  # the scouting loop
+    shot = _DxcamCapturer()                  # grab_once() behind the Calibrate dialog
+    assert len(created) == 1                 # ...both got the same camera, as dxcam does
+    assert shot.grab() == "frame"
+    shot.close()                             # calibration is done with it...
+    assert created[0].is_released is False   # ...but the loop is still capturing
+    assert loop.grab() == "frame"
+    loop.close()
+    assert created[0].is_released is True    # last one out turns the lights off
+    # A released camera is never handed back out — the next capturer gets a fresh one.
+    again = _DxcamCapturer()
+    assert len(created) == 2 and again.grab() == "frame"
+    again.close()
+    assert _DxcamCapturer._cam is None and _DxcamCapturer._users == 0
+
+
+def test_dxcam_capturer_recreates_a_camera_released_behind_its_back(monkeypatch):
+    # dxcam's own teardown paths can release the camera; a live capturer must recover
+    # rather than raise on every grab for the rest of the run.
+    import sys
+
+    from sf6_scout.capture import _DxcamCapturer
+
+    created: list = []
+    monkeypatch.setitem(sys.modules, "dxcam", _fake_dxcam_module(created))
+    monkeypatch.setattr(_DxcamCapturer, "_cam", None)
+    monkeypatch.setattr(_DxcamCapturer, "_users", 0)
+
+    cap = _DxcamCapturer()
+    created[0].release()
+    assert cap.grab() == "frame"
+    assert len(created) == 2
+    cap.close()
+    # close() must not double-count: the replacement is released, the user count is clean.
+    assert created[1].is_released is True and _DxcamCapturer._users == 0
+
+
 # --------------------------------------------------------------------------- Regions schema
 def test_regions_dual_side_round_trip():
     r = Regions(
