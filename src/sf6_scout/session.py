@@ -346,8 +346,54 @@ class BrowserSession:
                 except Exception:  # noqa: BLE001
                     self._page.wait_for_timeout(1500)
         if not data:
-            log.warning("no __NEXT_DATA__ at %s", url)
+            log.warning("no __NEXT_DATA__ at %s (cost %.0fs of the browser thread)",
+                        url, attempts * _DEFAULT_TIMEOUT_MS / 1000)
+            self._dump_page_shape(url)
         return data
+
+    def _dump_page_shape(self, url: str) -> None:
+        """Record what a page that carries no ``__NEXT_DATA__`` *does* carry.
+
+        Two routes stopped serving it — the home page and ``…/battlelog/…`` — and the
+        battle-log one is why the poller has never worked. Which fix applies depends
+        entirely on where the data went, and these markers tell those apart without a
+        live session:
+
+        * ``has_app_router_flight`` — ``self.__next_f`` means the route moved to Next's
+          App Router, which has no ``__NEXT_DATA__`` and no ``/_next/data`` route at all;
+          the payload is then in the flight chunks and can be parsed out of the HTML.
+        * ``has_replay_fields`` — if ``player1_info`` is in the HTML the data is still
+          server-rendered and only the envelope changed; if it isn't, the page fetches it
+          client-side and we should read that response instead.
+
+        Best-effort, capped, and never fatal.
+        """
+        try:
+            try:
+                html = self._page.content() or ""
+            except Exception:  # noqa: BLE001 - page may be mid-navigation
+                html = ""
+            payload = {
+                "url": url,
+                "landed_url": self._page.url,
+                "has_next_data_tag": "__NEXT_DATA__" in html,
+                "has_app_router_flight": "__next_f" in html,
+                "has_replay_fields": {
+                    field: field in html
+                    for field in ("player1_info", "player2_info", "short_id",
+                                  "replay_id", "fighter_id")
+                },
+                "html_len": len(html),
+                "page_text": self._page_text()[:4000],
+                "html_head": html[:6000],
+            }
+            out = self.settings.data_dir / "debug"
+            out.mkdir(parents=True, exist_ok=True)
+            path = out / f"pageshape-{time.strftime('%Y%m%d-%H%M%S')}.json"
+            path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            log.warning("wrote %s — it says where this page's data went", path)
+        except Exception as e:  # noqa: BLE001 - diagnostics must never break the app
+            log.debug("page-shape dump failed: %s", e)
 
     # ---- public ops (thread-safe; marshalled to the browser thread) -------
     def get_next_data(self, url: str) -> dict:

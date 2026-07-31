@@ -59,10 +59,25 @@ def latest_opponent_short_id(props: dict, your_id: str) -> str | None:
 
 
 def poll_once(session: BrowserSession, your_id: str, mode: str) -> str | None:
-    """Single battle-log poll → newest opponent short_id (or None)."""
+    """Single battle-log poll → newest opponent short_id (or None).
+
+    Every failure here used to return a bare ``None``, which is also what "you haven't
+    played yet" looks like — so a poller that had never once worked was indistinguishable
+    from a quiet one, and stayed unnoticed until a deferred detection failed to recover.
+    The three outcomes are now told apart in the log.
+    """
+    url = battlelog_url(your_id, mode)
     try:
-        props = session.get_page_props(battlelog_url(your_id, mode))
+        props = session.get_page_props(url)
     except Exception as e:  # noqa: BLE001
         log.warning("battle-log poll failed: %s", e)
         return None
-    return latest_opponent_short_id(props, your_id)
+    if not props:
+        log.warning("battle-log carried no pageProps (%s) — the page is not serving them; "
+                    "see the pageshape dump in data/debug/", url)
+        return None
+    sid = latest_opponent_short_id(props, your_id)
+    if sid is None:
+        log.info("battle-log had no usable replay yet (pageProps keys: %s)",
+                 sorted(props)[:8] if isinstance(props, dict) else type(props).__name__)
+    return sid

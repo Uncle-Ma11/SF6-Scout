@@ -1372,6 +1372,40 @@ def test_poller_empty():
     assert poller.latest_opponent_short_id({}, "ME") is None
 
 
+def test_poll_once_distinguishes_its_three_outcomes(caplog):
+    """A bare None meant "no replay yet", "the page served nothing" and "the fetch threw"
+    all at once, so a poller that had never worked looked like a quiet one. Live: the
+    battle-log route stopped carrying pageProps, and nothing said so."""
+    import logging
+
+    class _Session:
+        def __init__(self, result):
+            self._result = result
+
+        def get_page_props(self, _url):
+            if isinstance(self._result, Exception):
+                raise self._result
+            return self._result
+
+    replay = {"player1_info": {"player": {"short_id": "ME"}},
+              "player2_info": {"player": {"short_id": "OPP"}}}
+    with caplog.at_level(logging.INFO, logger="poller"):  # get_logger uses bare names
+        assert poller.poll_once(_Session({"replay_list": [replay]}), "ME", "rank") == "OPP"
+        assert not caplog.records                      # the happy path stays quiet
+
+        caplog.clear()
+        assert poller.poll_once(_Session({}), "ME", "rank") is None
+        assert "carried no pageProps" in caplog.text   # the live failure, now named
+
+        caplog.clear()
+        assert poller.poll_once(_Session({"common": {}}), "ME", "rank") is None
+        assert "no usable replay yet" in caplog.text   # served, but nothing to read
+
+        caplog.clear()
+        assert poller.poll_once(_Session(RuntimeError("boom")), "ME", "rank") is None
+        assert "poll failed" in caplog.text
+
+
 # --------------------------------------------------------------------------- ratelimit
 def test_ratelimit_backoff_and_breaker():
     rl = RateLimiter(0, 0, 1.0, 60.0, breaker_threshold=3)
