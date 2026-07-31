@@ -51,7 +51,7 @@ def physical_screen_size() -> tuple[int, int]:
 class SettingsPage(QWidget):
     settingsApplied = Signal(dict)   # {field_name: new_value}, changed fields only
     calibrateRequested = Signal()
-    detectCfnRequested = Signal()
+    refreshNameRequested = Signal()
     switchAccountRequested = Signal()
 
     def __init__(self, settings: Settings, parent=None):
@@ -80,15 +80,24 @@ class SettingsPage(QWidget):
         self._btn_switch.clicked.connect(self.switchAccountRequested)
 
         # -- player ----------------------------------------------------------
+        # The refresh button belongs to the Fighter NAME, not the CFN id: the id is a
+        # fixed property of the account (read once, never changes), while the name is a
+        # copy of something the player can change in-game at any time.
         self._fighter = QLineEdit()
         self._fighter.setPlaceholderText("your in-game Fighter ID (tells sides apart)")
+        self._btn_refresh = QPushButton("Refresh")
+        self._btn_refresh.setToolTip(
+            "Re-read your Fighter name from the signed-in account and save it. Use this "
+            "after renaming yourself in-game: the scout tells the two VS-screen sides "
+            "apart by this name, so a stale one makes it scout the wrong player. It is "
+            "also re-read on its own at launch and when you switch accounts.")
+        self._btn_refresh.clicked.connect(self.refreshNameRequested)
         self._cfn = QLineEdit()
         self._cfn.setPlaceholderText("your profile short id (for the poller)")
-        self._btn_detect = QPushButton("Detect")
-        self._btn_detect.setToolTip(
-            "Read your CFN id — and your Fighter name with it — from the signed-in "
-            "account, then press APPLY to keep them")
-        self._btn_detect.clicked.connect(self.detectCfnRequested)
+        self._cfn.setToolTip(
+            "The number in your Buckler's profile URL. It belongs to the account and "
+            "never changes, so it is read once at sign-in and then left alone — there is "
+            "nothing here to keep up to date.")
         self._mode = QComboBox()
         self._mode.addItems(["rank", "casual", "hub"])
         self._side = QComboBox()
@@ -179,14 +188,15 @@ class SettingsPage(QWidget):
         root.addLayout(acct_row)
 
         root.addWidget(AngledHeader("Player"))
-        cfn_row = QHBoxLayout()
-        cfn_row.addWidget(self._cfn, 1)
-        cfn_row.addWidget(self._btn_detect)
-        cfn_wrap = QWidget()
-        cfn_wrap.setLayout(cfn_row)
+        name_row = QHBoxLayout()
+        name_row.setContentsMargins(0, 0, 0, 0)  # keep the field flush with the rows below
+        name_row.addWidget(self._fighter, 1)
+        name_row.addWidget(self._btn_refresh)
+        name_wrap = QWidget()
+        name_wrap.setLayout(name_row)
         root.addLayout(self._grid([
-            ("Fighter name", self._fighter, "your_fighter_name"),
-            ("CFN id", cfn_wrap, "your_cfn_id"),
+            ("Fighter name", name_wrap, "your_fighter_name"),
+            ("CFN id", self._cfn, "your_cfn_id"),
             ("Play mode", self._mode, "play_mode"),
             ("Your side (fallback)", self._side, "your_side"),
         ]))
@@ -302,12 +312,29 @@ class SettingsPage(QWidget):
 
     @Slot(str, str)
     def set_identity(self, short_id: str, fighter_name: str) -> None:
-        """Fill in what was read off the account. Blank means "not found" — and must not
-        wipe a value the user set by hand."""
+        """Offer what was read off the account, for the user to keep with APPLY.
+
+        Blank means "not found" — and must not wipe a value the user set by hand."""
         if short_id:
             self._cfn.setText(short_id)
         if fighter_name:
             self._fighter.setText(fighter_name)
+
+    @Slot(str, str)
+    def adopt_identity(self, short_id: str, fighter_name: str) -> None:
+        """Show an identity that has already been *saved* (confirmed against the account).
+
+        Same fill as :meth:`set_identity`, but it also moves the APPLY baseline, because
+        nothing here is pending — the value came from the account and is already in .env.
+        Leaving the baseline behind would show a phantom "changed" field that the user has
+        to press APPLY on to clear. Only these two keys move, so edits in progress
+        elsewhere on the form stay pending, as the user left them.
+        """
+        self.set_identity(short_id, fighter_name)
+        if short_id:
+            self._baseline["your_cfn_id"] = short_id
+        if fighter_name:
+            self._baseline["your_fighter_name"] = fighter_name
 
     @Slot(str)
     def show_result(self, text: str) -> None:

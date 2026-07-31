@@ -410,6 +410,76 @@ def test_fetch_own_identity_reads_your_fighter_id():
     assert fetcher.fetch_own_identity(_FakeSession({}), "123") is None
 
 
+class _IdentitySession:
+    """Fake session for detect_identity: profile pages + the own-id discovery probe."""
+
+    def __init__(self, pages: dict[str, dict], candidates=(), raises: bool = False):
+        self.pages = pages
+        self.calls: list[str] = []
+        self._candidates = list(candidates)
+        self._raises = raises
+        self.discovery_calls = 0
+
+    def get_page_props(self, url: str) -> dict:
+        self.calls.append(url)
+        for key, props in self.pages.items():
+            if key in url:
+                return props
+        return {}
+
+    def own_id_candidates(self) -> list[str]:
+        self.discovery_calls += 1
+        if self._raises:
+            raise RuntimeError("home page did not load")
+        return list(self._candidates)
+
+
+def test_detect_identity_refresh_uses_the_id_on_file_without_discovery():
+    # The launch refresh: the id is settled, only the NAME can have gone stale (the
+    # player renamed in-game). Discovery is a navigation plus ~11s of waiting that, as of
+    # 2026-07-31, returns nothing at all — so it must not run when the answer is on file.
+    sess = _IdentitySession({"profile/2761268143": _play_props()}, candidates=["999999"])
+    assert fetcher.detect_identity(sess, known="2761268143", known_first=True) == \
+        ("2761268143", "Daigo")
+    assert sess.discovery_calls == 0
+
+
+def test_detect_identity_refresh_falls_back_to_discovery():
+    # ...but an id on file that no longer resolves is not the end of the road.
+    sess = _IdentitySession({"profile/555555": _play_props()}, candidates=["555555"])
+    assert fetcher.detect_identity(sess, known="111111", known_first=True) == \
+        ("555555", "Daigo")
+    assert sess.discovery_calls == 1
+
+
+def test_detect_identity_button_prefers_discovery_over_the_id_on_file():
+    # Detect exists to FIND the id, including correcting one typed wrong, so a real
+    # discovery outranks whatever is in the box. Both ids resolve here; order decides.
+    sess = _IdentitySession({"profile/": _play_props()}, candidates=["555555"])
+    assert fetcher.detect_identity(sess, known="111111") == ("555555", "Daigo")
+
+
+def test_detect_identity_button_falls_back_to_the_id_on_file():
+    # Buckler's stopped publishing an own-id (2026-07-31: the account menu links
+    # /profile/auth and a placeholder /profile/0/…). Detect must not dead-end by telling
+    # the user to paste an id that is already in the box — nor be stopped by a probe that
+    # throws rather than returning nothing.
+    pages = {"profile/2761268143": _play_props()}
+    assert fetcher.detect_identity(_IdentitySession(pages), known="2761268143") == \
+        ("2761268143", "Daigo")
+    assert fetcher.detect_identity(_IdentitySession(pages, raises=True),
+                                   known="2761268143") == ("2761268143", "Daigo")
+
+
+def test_detect_identity_offers_an_unconfirmed_candidate_without_a_name():
+    # An id whose profile has no name is offered for confirmation, never adopted, and
+    # only the first few candidates are ever fetched (one request each).
+    sess = _IdentitySession({}, candidates=[str(500000 + i) for i in range(6)])
+    assert fetcher.detect_identity(sess) == ("500000", None)
+    assert len(sess.calls) == fetcher.ID_CANDIDATE_LIMIT
+    assert fetcher.detect_identity(_IdentitySession({})) == (None, None)
+
+
 # --------------------------------------------------------------------------- resolver
 class _FakeSession:
     def __init__(self, pages: dict[str, dict]):
@@ -766,6 +836,36 @@ def test_settings_page_identity_fill_and_switch_intent():
     page.switchAccountRequested.connect(lambda: fired.append("switch"))
     page._btn_switch.click()
     assert fired == ["switch"]
+    page.deleteLater()
+
+
+def test_settings_page_refresh_button_targets_the_name_not_the_id():
+    """The PLAYER button re-reads the Fighter NAME: the CFN id is fixed for the account,
+    the name is a copy of something the player can change in-game."""
+    pytest.importorskip("PySide6", reason="settings page is a Qt widget")
+    from PySide6.QtWidgets import QApplication
+
+    from sf6_scout.settings_page import SettingsPage
+
+    _app = QApplication.instance() or QApplication([])  # noqa: F841 - lifetime
+    page = SettingsPage(Settings(_env_file=None, your_fighter_name="OldName",
+                                 your_cfn_id="2761268143"))
+    fired: list[str] = []
+    page.refreshNameRequested.connect(lambda: fired.append("refresh"))
+    page._btn_refresh.click()
+    assert fired == ["refresh"]
+
+    # An edit the user has in flight elsewhere on the form...
+    page._game_title.setText("Practice Window")
+    # ...survives a refresh, and the new name is NOT reported as pending: it came from
+    # the account and is already saved, so APPLY has nothing left to do with it.
+    page.adopt_identity("2761268143", "NewName")
+    assert page.values()["your_fighter_name"] == "NewName"
+    assert page.collect_changes() == {"game_window_title": "Practice Window"}
+    # set_identity is the other half of the pair — an unconfirmed guess, offered for the
+    # user to keep with APPLY, so that one *does* stay pending.
+    page.set_identity("2761268143", "Guess")
+    assert page.collect_changes()["your_fighter_name"] == "Guess"
     page.deleteLater()
 
 

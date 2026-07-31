@@ -260,3 +260,72 @@ def fetch_own_identity(session: BrowserSession, short_id: str) -> str | None:
     """
     card, _props = fetch_scouting(session, short_id)
     return card.name
+
+
+# At most this many *discovered* candidates are fetched before giving up (each is one
+# request). An id already on file is tried on top of that, and costs nothing to try.
+ID_CANDIDATE_LIMIT = 4
+
+
+def _name_of(session: BrowserSession, short_id: str) -> str | None:
+    """The Fighter name on ``short_id``'s profile, or None if it can't be read."""
+    try:
+        return fetch_own_identity(session, short_id)
+    except Exception as e:  # noqa: BLE001 - a candidate that won't fetch isn't ours
+        log.warning("profile fetch failed for candidate %s: %s", short_id, e)
+        return None
+
+
+def detect_identity(
+    session: BrowserSession, *, known: str | None = None, known_first: bool = False
+) -> tuple[str | None, str | None]:
+    """``(short_id, fighter_name)`` for the signed-in account; either may be None.
+
+    Only the *id* is uncertain — Buckler's own-user pageProps path is unconfirmed, so the
+    session offers several candidates. Each is confirmed by fetching its profile: a
+    candidate that yields a display name is a real profile, and the name is exactly what
+    we needed anyway, from the same field the overlay uses for opponents. So the fetch is
+    validation and payload in one, and nothing is adopted unverified.
+
+    ``known`` is an id already on file, which discovery has no need to rediscover. Where
+    it sits in the order is the whole point:
+
+    * ``known_first`` — a *refresh* of the same account, where the id is settled and only
+      the name may have gone stale. Tried alone, returning before the home page is even
+      opened. That matters: discovery costs a navigation plus up to 11s waiting on props
+      and a header which, as of 2026-07-31, no longer carry an id at all (the account
+      menu links ``/profile/auth`` and a placeholder ``/profile/0/…``), so it would fail
+      slowly on every launch and dump a whoami diagnostic each time.
+    * otherwise — the Detect button, whose job is to *find* the id, including correcting
+      one typed wrong. A real discovery has to win, so the known id is the last resort:
+      better than telling the user to paste an id that is already in the box.
+
+    Blocking network work — call it off the GUI thread.
+    """
+    if known and known_first:
+        name = _name_of(session, known)
+        if name:
+            log.info("identity confirmed from the id on file: %s = %r", known, name)
+            return known, name
+        log.info("id on file (%s) gave no profile name — falling back to discovery", known)
+    try:
+        candidates = session.own_id_candidates()
+    except Exception as e:  # noqa: BLE001 - discovery is optional when an id is on file
+        log.warning("own-id lookup failed: %s", e)
+        candidates = []
+    first: str | None = None
+    for sid in candidates[:ID_CANDIDATE_LIMIT]:
+        first = first or sid
+        name = _name_of(session, sid)
+        if name:
+            log.info("identity confirmed: %s = %r", sid, name)
+            return sid, name
+        log.info("candidate %s has no profile name — trying the next", sid)
+    if known and not known_first:
+        name = _name_of(session, known)
+        if name:
+            log.info("identity confirmed from the id on file: %s = %r", known, name)
+            return known, name
+    # Nothing confirmed. Hand back the best guess (if any) with no name, so the caller
+    # can offer it for confirmation rather than pretending it's verified.
+    return first, None

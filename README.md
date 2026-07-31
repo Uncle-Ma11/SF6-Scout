@@ -66,9 +66,10 @@ Copy-Item .env.example .env
 
 ```powershell
 sf6-scout calibrate             # drag boxes over BOTH players' name/rating + the trigger anchor
-# in .env: SF6_YOUR_FIGHTER_NAME (your in-game player name — the only identity input the
-#          scout needs; it's how it tells which side is you) and SF6_YOUR_CFN_ID (the
-#          SETTINGS tab's "Detect" button fills this in once you're signed in)
+# in .env: SF6_YOUR_FIGHTER_NAME (your in-game player name — it's how the scout tells
+#          which side is you; read off your account at sign-in, and re-readable any time
+#          with SETTINGS → Refresh) and SF6_YOUR_CFN_ID (the number in your profile URL,
+#          fixed for the account — read once at sign-in, or paste it by hand)
 sf6-scout run                   # sign in to Capcom ID, then the overlay + control window
 ```
 
@@ -86,6 +87,19 @@ CAPTCHA, a verification code, a form we couldn't fill, or a stall past 20s — t
 *Use the browser window* signs in on Capcom's own page if the automatic fill can't get through.
 Cancel or quit the gate and nothing launches. For layout/settings work without any of this,
 `sf6-scout gui` runs the whole GUI offline.
+
+**Your Fighter name is re-read from the account, never guessed.** It's a copy of something
+you can change in-game at any time, and a stale copy is worse than none: the side-picker
+decides which VS name is *you* by similarity, so a name matching neither side leaves the
+choice to noise and the scout reports the wrong player about half the time. It is re-read at
+exactly four moments and nowhere else — **launch** (after the gate, including an automatic
+sign-in), a mid-run **Log in**, **Switch account**, and **SETTINGS → Refresh** for a rename
+you make while the app is open. With a CFN id on file each of those is a single profile
+fetch. The status bar says `Fighter name updated: old → new` when it changed, and if the
+account can't be reached it keeps what it has and says so rather than clearing it.
+
+Your **CFN id** has no such button: it belongs to the account and never changes, so it's read
+once when you sign in and then left alone.
 
 **Switching accounts.** SETTINGS → **Switch account…**. Editing the email/password fields
 alone can't do it: being signed in is a cookie in the browser profile, and `is_authed()` only
@@ -174,15 +188,22 @@ throw) and centralised constants. Confirm each in a logged-in **headed** browser
       replay appears (decides whether polling helps by game 2). → tune `SF6_POLL_INTERVAL_S`.
 - [ ] **Own CFN id path** — the pageProps location of the logged-in user. → `session.py`
       `own_id_candidates` offers every "me"-shaped source (top-level `sid`, `common.user.*`,
-      any node with an explicit me-marker) and `app._detect_identity` confirms each by
+      any node with an explicit me-marker) and `fetcher.detect_identity` confirms each by
       fetching its profile — a candidate that returns a name is real, and the name is the
       other half of the identity. **Ids merely sitting beside `fighter_id`/`personal_info`
       are excluded on purpose**: on the home page those are rankings, so accepting one
       would adopt a stranger. When nothing is found the home pageProps is dumped to
       `data/debug/whoami-<ts>.json` — that dump is how this path gets confirmed, since it
-      can't be reproduced without a live logged-in session. Fallback: set `SF6_YOUR_CFN_ID`
-      by hand (it's the number in your profile URL); the Fighter name then follows from the
-      confirmed `personal_info.fighter_id` field (`fetcher.fetch_own_identity`).
+      can't be reproduced without a live logged-in session. **As of 2026-07-31 discovery
+      finds nothing at all** (dump `whoami-20260731-142503.json`): home pageProps is `{}`
+      and the only profile links on the page are `/profile/auth` and a placeholder
+      `/profile/0/…`, so there is no id to scrape. Following `/profile/auth`, which is the
+      site's own "my profile" link, is the untried lead. Meanwhile the id already on file
+      carries the whole flow: `detect_identity(known=…)` uses it as the fast path (one
+      request, no navigation), so discovery only has to work on a first run. Fallback:
+      set `SF6_YOUR_CFN_ID` by hand (it's the number in your profile URL); the Fighter
+      name then follows from the confirmed `personal_info.fighter_id` field
+      (`fetcher.fetch_own_identity`).
 
 **Confirmed live:**
 - **Headless is hard-blocked**: Buckler's WAF returns **403 for headless Chromium on

@@ -195,8 +195,8 @@ Optional polish: bundle Oswald/Noto (SIL OFL) under `presets/fonts/` via
 
 | Group | Field (env key) | Widget | Applies |
 |---|---|---|---|
-| PLAYER | `your_fighter_name` | QLineEdit | live |
-| | `your_cfn_id` | QLineEdit + **Detect** (reuses `session.whoami()` flow from `app._resolve_your_id`) | live¹ |
+| PLAYER | `your_fighter_name` | QLineEdit + **Refresh** (re-reads it off the account via `app._adopt_identity`) | live |
+| | `your_cfn_id` | QLineEdit (fixed for the account — read at sign-in, no button) | live¹ |
 | | `play_mode` | combo rank/casual/hub | live |
 | | `your_side` (labeled "fallback") | combo auto/left/right | live |
 | CAPTURE | *(detected resolution — read-only status)* | label | — |
@@ -205,8 +205,8 @@ Optional polish: bundle Oswald/Noto (SIL OFL) under `presets/fonts/` via
 | | *(calibration status: "Reading areas: auto-scaled ✓ · Anchor: **missing** — recalibrate", via `settings.find_calibration(f"{w}x{h}")`)* | label + **Recalibrate…** → existing `run_calibration_dialog` | next Start |
 | ADVANCED (collapsed) | `ocr_engine`, `ocr_lang`, `ocr_min_confidence`, `ocr_upscale`, `anchor_match_threshold`, `capture_frames_per_detection`, `poll_interval_s`, `game_window_title` | per type | mixed² |
 
-¹ also assigns `pollerw.your_id` (the poller copies it at construction — same
-pattern as `app._resolve_your_id`).
+¹ also assigns `pollerw.your_id` (the poller copies it at construction — see
+`app._persist_identity`).
 ² live: `ocr_min_confidence`, `capture_frames_per_detection`, `poll_interval_s`,
 `game_window_title`; next-Start: `ocr_engine/lang/upscale`, `anchor_match_threshold`.
 

@@ -494,6 +494,9 @@ class ScoutApp:
         self.watcher = ForegroundWatcher(settings)
         self._scouting = False
         self._pending_capture_restart = False
+        # One identity read at a time — Refresh is a button on a rate-limited, WAF-shy
+        # session, and an impatient double-click should not become two fetches.
+        self._identity_lock = threading.Lock()
         # Debounce for persisting overlay appearance while the slider drags.
         self._overlay_prefs_timer = QTimer()
         self._overlay_prefs_timer.setSingleShot(True)
@@ -575,7 +578,7 @@ class ScoutApp:
         # settings page: persist/apply + CFN-id detection
         if self.control.settings_page is not None:
             self.control.settings_page.settingsApplied.connect(self._on_settings_applied)
-            self.control.settings_page.detectCfnRequested.connect(self._on_detect_cfn)
+            self.control.settings_page.refreshNameRequested.connect(self._on_refresh_name)
             self.control.settings_page.switchAccountRequested.connect(self._on_switch_account)
 
         self.watcher.start()
@@ -720,39 +723,8 @@ class ScoutApp:
             QMetaObject.invokeMethod(self.capture, "start_loop", Qt.QueuedConnection)
 
     # ---- account identity (who the signed-in account is) -------------------
-    # At most this many candidate ids are fetched before giving up (each is one request).
-    _ID_CANDIDATE_LIMIT = 4
-
-    def _detect_identity(self) -> tuple[str | None, str | None]:
-        """``(short_id, fighter_name)`` for the signed-in account; either may be None.
-
-        Only the *id* is uncertain — Buckler's own-user pageProps path is unconfirmed, so
-        the session offers several candidates. Each is confirmed by fetching its profile:
-        a candidate that yields a display name is a real profile, and the name is exactly
-        what we needed anyway, from the same field the overlay uses for opponents. So the
-        fetch is validation and payload in one, and nothing is adopted unverified.
-        Blocking network work — call it off the GUI thread.
-        """
-        try:
-            candidates = self.session.own_id_candidates()
-        except Exception as e:  # noqa: BLE001
-            log.warning("own-id lookup failed: %s", e)
-            return None, None
-        first: str | None = None
-        for sid in candidates[:self._ID_CANDIDATE_LIMIT]:
-            first = first or sid
-            try:
-                name = fetcher.fetch_own_identity(self.session, sid)
-            except Exception as e:  # noqa: BLE001 - try the next candidate
-                log.warning("profile fetch failed for candidate %s: %s", sid, e)
-                continue
-            if name:
-                log.info("identity confirmed: %s = %r", sid, name)
-                return sid, name
-            log.info("candidate %s has no profile name — trying the next", sid)
-        # Nothing confirmed. Hand back the best guess (if any) with no name, so the caller
-        # can offer it for confirmation rather than pretending it's verified.
-        return first, None
+    # The lookup itself lives in fetcher.detect_identity; what differs per caller is
+    # only where an id already on file sits in the candidate order (see its docstring).
 
     def _persist_identity(self, short_id: str | None, fighter_name: str | None) -> None:
         """Write both identity fields to .env and adopt them live (None clears)."""
@@ -765,26 +737,15 @@ class ScoutApp:
         self._your_id = self.settings.your_cfn_id or None
         self.pollerw.your_id = self._your_id
 
-    def _on_detect_cfn(self) -> None:
-        page = self.control.settings_page
+    def _on_refresh_name(self) -> None:
+        """SETTINGS → Refresh: re-read the Fighter name from the account, on demand.
 
-        def do_detect() -> None:
-            sid, name = self._detect_identity()
-            if not sid:
-                self.controller.statusMessage.emit(
-                    "could not detect your CFN id — paste it from your profile URL "
-                    "(the log says where a diagnostic dump was written)")
-                return
-            self._your_id = sid
-            self.pollerw.your_id = sid
-            if page is not None:
-                QMetaObject.invokeMethod(page, "set_identity", Qt.QueuedConnection,
-                                         Q_ARG(str, sid), Q_ARG(str, name or ""))
-            self.controller.statusMessage.emit(
-                f"your CFN id: {sid} ({name}) — press APPLY to keep it" if name else
-                f"found {sid}, but it has no Buckler's profile — check it's yours before APPLY")
-
-        threading.Thread(target=do_detect, name="detect-cfn", daemon=True).start()
+        The third and last trigger of the same read (launch and Switch account are the
+        others). It exists because a rename happens between launches: the name the scout
+        matches VS screens against is a copy, and this is how the player syncs it without
+        restarting. The CFN id needs no such button — it is fixed for the account.
+        """
+        self._adopt_identity(switched=False, on_demand=True)
 
     def _on_switch_account(self) -> None:
         """Sign out and re-run the launch gate for a different Capcom ID.
@@ -805,46 +766,101 @@ class ScoutApp:
             return
         self._adopt_identity(switched=True)
 
-    def _adopt_identity(self, *, switched: bool) -> None:
+    def _adopt_identity(self, *, switched: bool, on_demand: bool = False) -> None:
         """Read CFN id + Fighter name off the signed-in account and adopt them.
 
-        Both belong to the *account*, not to the app. After a switch a leftover pair is
-        silently wrong rather than merely stale — the poller would report a stranger's
-        matches as yours, and ``pick_opponent`` compares the VS names against your Fighter
-        name, so the wrong one makes it scout YOU — hence ``switched`` rewrites them
-        wholesale, clearing them if the new account's identity can't be read.
+        The one implementation behind the three moments the identity is re-read: a
+        **login** (the launch gate, or a mid-run Log in), **Switch account**, and the
+        SETTINGS **Refresh** button. Nothing else re-reads it — in particular the poller
+        and the capture loop never touch it, so the name can only change when the player
+        asked for it or the account did.
 
-        At startup (``switched=False``) nothing is ever cleared: an unset CFN id is just
-        unset, and wiping a hand-typed Fighter name to "fix" it would be vandalism.
+        Both fields belong to the *account*, not to the app. After a switch a leftover
+        pair is silently wrong rather than merely stale — the poller would report a
+        stranger's matches as yours, and ``pick_opponent`` compares the VS names against
+        your Fighter name, so the wrong one makes it scout YOU — hence ``switched``
+        rewrites them wholesale, clearing them if the new account can't be read.
+
+        Otherwise nothing is ever *cleared*: an unset CFN id is just unset, and wiping a
+        Fighter name because the account couldn't be reached would be vandalism.
+        Overwriting one with a name the account confirmed is the opposite — the account is
+        what the name is a copy *of*, so a fresh read always wins.
+
+        Safe to call from any thread (``on_demand`` says a human is waiting, which only
+        changes the wording).
         """
+        if not self._identity_lock.acquire(blocking=False):
+            self.controller.statusMessage.emit("already reading your account's identity…")
+            return
         page = self.control.settings_page
-        self.control.set_status("reading your account's identity…")
+        self.controller.statusMessage.emit("reading your account's identity…")
+        # An id on file is settled — unless the account just changed underneath it, in
+        # which case it belongs to the PREVIOUS account and is the thing being replaced.
+        known = None if switched else (self.settings.your_cfn_id or None)
+        previous = self.settings.your_fighter_name
 
         def do_adopt() -> None:
-            sid, name = self._detect_identity()
-            # Only a *confirmed* pair is stored. An unconfirmed candidate is offered in the
-            # form for the user to accept with APPLY — writing a guess to .env would be the
-            # same silent-wrongness this whole flow exists to prevent.
-            if name:
-                self._persist_identity(sid, name)
-            elif switched:
-                self._persist_identity(None, None)
-            if page is not None:
-                QMetaObject.invokeMethod(page, "refresh_from_settings", Qt.QueuedConnection)
-            if name:
-                self.controller.statusMessage.emit(
-                    f"{'switched to' if switched else 'signed in as'} {name} ({sid})")
-                return
-            if sid and page is not None:
-                QMetaObject.invokeMethod(page, "set_identity", Qt.QueuedConnection,
-                                         Q_ARG(str, sid), Q_ARG(str, ""))
-            self.controller.statusMessage.emit(
-                f"is CFN id {sid} yours? confirm it and your Fighter name on SETTINGS, "
-                "then APPLY" if sid else
-                "could not read your CFN id or Fighter name from the account — set them "
-                "on the SETTINGS tab before starting (details in the log)")
+            try:
+                self._adopt_identity_blocking(
+                    page, known=known, previous=previous, switched=switched,
+                    on_demand=on_demand)
+            finally:
+                self._identity_lock.release()
 
         threading.Thread(target=do_adopt, name="adopt-identity", daemon=True).start()
+
+    def _adopt_identity_blocking(
+        self, page, *, known: str | None, previous: str | None,
+        switched: bool, on_demand: bool,
+    ) -> None:
+        """The network half of :meth:`_adopt_identity`, on its worker thread."""
+        sid, name = fetcher.detect_identity(self.session, known=known, known_first=True)
+        # Only a *confirmed* pair is stored. An unconfirmed candidate is offered in the
+        # form for the user to accept with APPLY — writing a guess to .env would be the
+        # same silent-wrongness this whole flow exists to prevent.
+        if name:
+            self._persist_identity(sid, name)
+            if page is not None:
+                # Targeted, not refresh_from_settings: this can fire while the user is
+                # part-way through editing the form, and a full reload would throw those
+                # edits away.
+                QMetaObject.invokeMethod(page, "adopt_identity", Qt.QueuedConnection,
+                                         Q_ARG(str, sid or ""), Q_ARG(str, name))
+        elif switched:
+            self._persist_identity(None, None)
+            if page is not None:
+                # Both fields were deliberately cleared, and only a full reload can blank
+                # a field (the identity slots refuse to write an empty value).
+                QMetaObject.invokeMethod(page, "refresh_from_settings", Qt.QueuedConnection)
+        if name:
+            # A rename is the case this exists for, and the one the user has no other way
+            # to notice — the field just quietly disagrees with the game.
+            if previous and previous != name and not switched:
+                msg = f"Fighter name updated: {previous} → {name}"
+            elif switched:
+                msg = f"switched to {name} ({sid})"
+            elif on_demand:
+                msg = f"Fighter name is already up to date: {name}"
+            else:
+                msg = f"signed in as {name} ({sid})"
+            self.controller.statusMessage.emit(msg)
+            return
+        if known:
+            # We still know who you are; only the re-read failed. Don't send the user to
+            # SETTINGS to fix fields that are populated and probably fine.
+            self.controller.statusMessage.emit(
+                "could not re-read your Fighter name from your account — keeping "
+                f"{previous!r} (details in the log)" if previous else
+                "could not read your Fighter name from your account (details in the log)")
+            return
+        if sid and page is not None:
+            QMetaObject.invokeMethod(page, "set_identity", Qt.QueuedConnection,
+                                     Q_ARG(str, sid), Q_ARG(str, ""))
+        self.controller.statusMessage.emit(
+            f"is CFN id {sid} yours? confirm it and your Fighter name on SETTINGS, "
+            "then APPLY" if sid else
+            "could not read your CFN id or Fighter name from the account — set them "
+            "on the SETTINGS tab before starting (details in the log)")
 
     def _on_auth(self) -> None:
         def do_auth() -> None:
@@ -858,8 +874,10 @@ class ScoutApp:
                 ok = self.session.ensure_authed(interactive=not has_creds)
                 if ok:
                     self.controller.statusMessage.emit("logged in ✓")
-                    if not self._your_id:
-                        self._resolve_your_id()
+                    # A login is one of the moments the identity is re-read — whoever
+                    # just signed in owns the name, and after a mid-run re-auth this is
+                    # the only chance to notice it changed before the next launch.
+                    self._adopt_identity(switched=False)
                 elif has_creds:
                     self.controller.statusMessage.emit(
                         "login failed — check your Capcom email/password, or finish it in "
@@ -878,18 +896,18 @@ class ScoutApp:
         if profile:
             self.control.set_status(f"calibration saved: {profile}")
 
-    def _resolve_your_id(self) -> None:
-        """After a login with no CFN id on file: read it (and the name) off the account."""
-        self._on_detect_cfn()
-
     # ---- run --------------------------------------------------------------
     def show(self) -> None:
         self.control.show()
-        if not self.settings.your_cfn_id:
-            # No id on file and we just signed in — read it off the account now. Leaving
-            # the fields blank until the user finds the Detect button means the poller and
-            # the VS side-picker are both silently disabled in the meantime.
-            self._adopt_identity(switched=False)
+        # Re-read the identity on EVERY launch, not just when the CFN id is missing.
+        # The id is stable, but the Fighter name is a copy of a value the player can
+        # change in-game at any time, and a stale copy is worse than no copy: with a name
+        # that matches neither VS-screen side, pick_opponent's "you are the more similar
+        # side" test is decided by noise, so the scout reports the wrong player about
+        # half the time (live 2026-07-31 — renamed in-game, .env kept the old name and
+        # nothing ever refreshed it). With an id on file this is one profile fetch; with
+        # none it is the first-run detection this used to do, unchanged.
+        self._adopt_identity(switched=False)
 
     def shutdown(self) -> None:
         self.watcher.stop()
