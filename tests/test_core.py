@@ -725,6 +725,14 @@ def test_candidate_queries_survive_a_separator_the_ocr_got_wrong():
     assert q("9 Graves") == ["9 Graves", "9 Grave", "Graves"]
     # Sub-minimum tokens are still dropped (the endpoint needs 4 chars).
     assert all(len(x) >= 4 for x in q("A B Cd Efgh"))
+    # A script change is a word boundary too. Live 2026-07-31: "s a f s带我去た" read as
+    # "safs带我去た" (one fragment, conf 0.99) — no separator, no case change and no digit
+    # left in the read, so the CJK run is the only query that can still match.
+    assert "带我去た" in q("safs带我去た")
+    # ...but kana and kanji are ONE class: splitting them would shred a Japanese name
+    # into pieces below the 4-char minimum. This one yields no tokens at all — just the
+    # read and its tail-trimmed retry.
+    assert q("上手くなりたい") == ["上手くなりたい", "上手くなりた"]
 
 
 def test_resolver_recovers_a_name_whose_space_the_ocr_dropped():

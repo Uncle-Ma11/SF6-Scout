@@ -192,10 +192,16 @@ def _name_hit(candidate: str | None, ocr_name: str | None) -> bool:
 # with one and "IraqLobster" without, both as a single fragment at conf >= 0.98, so
 # there is no gap left in the geometry to recover. Splitting here yields a query lying
 # wholly on ONE side of the doubt, which a substring search still matches.
+# Kana, CJK ideographs and Hangul kept as ONE class on purpose: Japanese names mix kanji
+# and kana mid-word ("上手くなりたい"), so splitting between them would shred them into
+# pieces below the 4-char search minimum.
+_CJK = r"぀-ヿ㐀-䶿一-鿿豈-﫿가-힯"
 _TOKEN_BOUNDARY_RE = re.compile(
     r"[\s_\-.·]+"                                  # a separator that IS there
     r"|(?<=[a-z0-9])(?=[A-Z])"                     # camelCase -> camel | Case
     r"|(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])"    # letter <-> digit hand-off
+    rf"|(?<=[A-Za-z0-9])(?=[{_CJK}])"              # script change: latin -> CJK
+    rf"|(?<=[{_CJK}])(?=[A-Za-z0-9])"              # ...and back
 )
 
 
