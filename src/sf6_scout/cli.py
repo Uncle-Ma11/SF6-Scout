@@ -209,8 +209,11 @@ def cmd_ocr_test(args: argparse.Namespace, s: Settings) -> int:
     if args.whole:
         print(f"=== whole-image OCR ({width}x{height}) ===")
         pre = ocrmod.preprocess(img, upscale=s.ocr_upscale)
-        for text, conf in engine.recognize(pre):
-            print(f"  {conf:5.2f}  {text!r}")
+        for text, conf, *extent in engine.recognize(pre):
+            # The x-extent is what tells a name apart from artwork sharing its box, so
+            # show it here too — this is the tool you reach for when sizing a region.
+            where = f"   x {extent[0]:.0f}..{extent[1]:.0f}" if extent else ""
+            print(f"  {conf:5.2f}  {text!r}{where}")
         rating, kind, rconf = ocrmod.parse_rating(engine.recognize(pre))
         print(f"  -> parsed rating: {rating} {kind or ''} (conf {rconf:.2f})")
         return 0

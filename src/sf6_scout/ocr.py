@@ -58,9 +58,26 @@ class OcrResult:
 
 
 class OcrEngine(Protocol):
-    def recognize(self, image: np.ndarray) -> list[tuple[str, float]]:
-        """Return [(text, confidence in 0..1), ...] for the (preprocessed) image."""
+    def recognize(self, image: np.ndarray) -> list[tuple]:
+        """Return one tuple per detected fragment of the (preprocessed) image.
+
+        ``(text, confidence in 0..1)``, extended to ``(text, confidence, x0, x1)`` with
+        the fragment's horizontal extent when the engine reports box geometry — which
+        is how :func:`read_name` tells a name apart from background artwork sharing its
+        crop. Consumers must tolerate the short form: geometry is best-effort.
+        """
         ...
+
+
+def _fragment(text: str, conf: float, poly) -> tuple:
+    """A read, carrying its x-extent when the engine gave us one."""
+    if poly is None:
+        return (text, conf)
+    try:
+        xs = [float(p[0]) for p in poly]
+    except (TypeError, IndexError, ValueError):
+        return (text, conf)
+    return (text, conf, min(xs), max(xs)) if xs else (text, conf)
 
 
 class _PaddleEngine:
@@ -107,26 +124,32 @@ class _PaddleEngine:
         return _parse_paddle(raw)
 
 
-def _parse_paddle(raw) -> list[tuple[str, float]]:
-    """Flatten PaddleOCR 3.x or 2.x output into [(text, score), ...]."""
-    out: list[tuple[str, float]] = []
+def _parse_paddle(raw) -> list[tuple]:
+    """Flatten PaddleOCR 3.x or 2.x output into [(text, score, x0, x1), ...]."""
+    out: list[tuple] = []
     if not raw:
         return out
     for item in raw:
-        # 3.x: OCRResult (dict subclass) with parallel rec_texts / rec_scores.
+        # 3.x: OCRResult (dict subclass) with parallel rec_texts / rec_scores, and the
+        # matching quads in rec_polys (dt_polys before recognition-time filtering).
         data = item if isinstance(item, dict) else getattr(item, "res", None)
         if isinstance(data, dict) and "rec_texts" in data:
             texts = data.get("rec_texts") or []
             scores = data.get("rec_scores") or []
+            polys = data.get("rec_polys")
+            if polys is None:
+                polys = data.get("dt_polys")
             for i, t in enumerate(texts):
-                out.append((str(t), float(scores[i]) if i < len(scores) else 0.0))
+                score = float(scores[i]) if i < len(scores) else 0.0
+                poly = polys[i] if polys is not None and i < len(polys) else None
+                out.append(_fragment(str(t), score, poly))
             continue
         # 2.x: item is the per-image list of [box, (text, score)] lines.
         lines = item if isinstance(item, list) else [item]
         for line in lines or []:
             try:
                 text, score = line[1]
-                out.append((str(text), float(score)))
+                out.append(_fragment(str(text), float(score), line[0]))
             except (TypeError, IndexError, ValueError):
                 continue
     return out
@@ -138,10 +161,10 @@ class _EasyOcrEngine:
 
         self._reader = easyocr.Reader([lang], gpu=False, verbose=False)
 
-    def recognize(self, image: np.ndarray) -> list[tuple[str, float]]:
-        out: list[tuple[str, float]] = []
-        for _box, text, conf in self._reader.readtext(image):
-            out.append((str(text), float(conf)))
+    def recognize(self, image: np.ndarray) -> list[tuple]:
+        out: list[tuple] = []
+        for box, text, conf in self._reader.readtext(image):
+            out.append(_fragment(str(text), float(conf), box))
         return out
 
 
@@ -152,12 +175,13 @@ class _TesseractEngine:
         self._pt = pytesseract
         self._lang = "eng" if lang == "en" else lang
 
-    def recognize(self, image: np.ndarray) -> list[tuple[str, float]]:
+    def recognize(self, image: np.ndarray) -> list[tuple]:
         from pytesseract import Output
 
         data = self._pt.image_to_data(image, lang=self._lang, output_type=Output.DICT)
-        out: list[tuple[str, float]] = []
-        for text, conf in zip(data["text"], data["conf"], strict=False):
+        out: list[tuple] = []
+        for text, conf, left, width in zip(data["text"], data["conf"], data["left"],
+                                           data["width"], strict=False):
             text = text.strip()
             if not text:
                 continue
@@ -165,7 +189,7 @@ class _TesseractEngine:
                 c = float(conf)
             except (TypeError, ValueError):
                 c = -1.0
-            out.append((text, max(0.0, c) / 100.0))
+            out.append((text, max(0.0, c) / 100.0, float(left), float(left) + float(width)))
         return out
 
 
@@ -190,8 +214,8 @@ def make_engine(engine: str, lang: str = "ch") -> OcrEngine:
     return eng
 
 
-def _max_conf(reads: list[tuple[str, float]]) -> float:
-    return max((c for _, c in reads), default=0.0)
+def _max_conf(reads: list[tuple]) -> float:
+    return max((r[1] for r in reads), default=0.0)
 
 
 class _MultiLangEngine:
@@ -265,28 +289,63 @@ def preprocess(crop: np.ndarray, *, upscale: float = 2.5, binarize: bool = False
 # --------------------------------------------------------------------------- field readers
 
 
-def _best(reads: list[tuple[str, float]]) -> tuple[str, float]:
+def _best(reads: list[tuple]) -> tuple[str, float]:
     if not reads:
         return "", 0.0
-    text, conf = max(reads, key=lambda tc: tc[1])
-    return text.strip(), conf
+    frag = max(reads, key=lambda r: r[1])
+    return frag[0].strip(), frag[1]
+
+
+# The VS-screen name box has to be wide enough for the longest Fighter ID, which means
+# it also contains character art. That art OCRs *confidently* ("HECOKF" at 0.96, "98" at
+# 0.99 — 2026-07-30 frames), so confidence alone cannot filter it; position can. The name
+# is a single run anchored at the box's left edge, and scenery sits well clear of it.
+_NAME_GAP_RATIO = 0.75    # of line height — a word space is far tighter than this
+_NAME_MIN_FRAGMENT_CONF = 0.50
+
+
+def _name_run(reads: list[tuple], line_height: float) -> list[tuple]:
+    """Keep the left-anchored run of fragments, dropping background artwork.
+
+    Walks left to right from the leftmost fragment and stops at the first horizontal
+    gap wider than ``_NAME_GAP_RATIO`` of the line height. Faint specks that overlap
+    the name's own box (a stray "E" at 0.35) survive that walk, so trailing fragments
+    also have to clear a confidence floor; the leftmost fragment is always kept, so a
+    genuinely damaged name is never filtered away to nothing. Engines that report no
+    geometry fall back to joining everything, as before.
+    """
+    if not reads or any(len(r) < 4 for r in reads):
+        return reads
+    ordered = sorted(reads, key=lambda r: r[2])
+    max_gap = line_height * _NAME_GAP_RATIO
+    run = [ordered[0]]
+    right = ordered[0][3]
+    for frag in ordered[1:]:
+        if frag[2] - right > max_gap:
+            break
+        if frag[1] >= _NAME_MIN_FRAGMENT_CONF:
+            run.append(frag)
+            right = max(right, frag[3])
+    return run
 
 
 def read_name(crop: np.ndarray, engine: OcrEngine, *, upscale: float = 2.5) -> tuple[str, float]:
     """OCR a name region. Names can carry unusual glyphs — keep the raw highest-conf read."""
     img = preprocess(crop, upscale=upscale, binarize=False)
     reads = engine.recognize(img)
-    # A name may OCR as multiple fragments; join in reading order, weight conf by length.
     if not reads:
         return "", 0.0
-    text = " ".join(t.strip() for t, _ in reads if t.strip())
+    # A name may OCR as multiple fragments; join the run in reading order, weight conf
+    # by length. ``img`` is the upscaled crop, the same space the fragment boxes use.
+    reads = _name_run(reads, img.shape[0])
+    text = " ".join(r[0].strip() for r in reads if r[0].strip())
     text = re.sub(r"\s+", " ", text).strip()
-    conf = sum(c * max(1, len(t)) for t, c in reads) / sum(max(1, len(t)) for t, _ in reads)
+    conf = sum(r[1] * max(1, len(r[0])) for r in reads) / sum(max(1, len(r[0])) for r in reads)
     return text, conf
 
 
 def parse_rating(
-    reads: list[tuple[str, float]], kind_hint: str | None = None
+    reads: list[tuple], kind_hint: str | None = None
 ) -> tuple[int | None, str | None, float]:
     """Parse numeric rating + MR/LP tag from a set of OCR reads.
 
@@ -300,7 +359,7 @@ def parse_rating(
     """
     kind: str | None = None
     candidates: list[tuple[int, float, float]] = []  # (value, confidence, score)
-    for text, conf in reads:
+    for text, conf, *_extent in reads:
         upper = text.upper()  # .upper() leaves CJK label chars (评分/积分) unchanged
         # Kind from labels — independent of the points counter, since a merged read
         # ("M评分1601 242725积分") carries both 评分 (MR) and 积分 (points).

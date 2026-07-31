@@ -201,10 +201,20 @@ throw) and centralised constants. Confirm each in a logged-in **headed** browser
   retry ladder (`candidate_queries`) + separator-insensitive fuzzy candidate matching
   (`_name_hit`, edit distance ≤2, MR/LP-gated). Detections are dumped to `data/debug/`
   (`SF6_DEBUG_SAVE_DETECTIONS`) so the next edge case is reproducible offline.
-- **Long names overflow the name crop** (~13 chars at the fixed banner width): e.g.
-  `Thinkspaghetti` OCRs as `Thinkspaghett`. Harmless in practice — the search endpoint's
-  substring match + MR disambiguation resolved 9/9 including these (don't widen the
-  crop: banner decor art contains letter shapes that would pollute the read).
+- **Long names overflowed the name crop** (~13 chars at the old banner width), and the
+  overflow is *not* always harmless (live 2026-07-30): a clean truncation
+  (`Thinkspaghetti` → `Thinkspaghett`) is absorbed by the search endpoint's substring
+  match, but when the crop edge lands **mid-glyph** the last character comes back
+  *wrong* rather than missing — `Tomorrow Comes` → `Tomorrow Cor` — which no substring
+  search can match. Fixed on three fronts: the name boxes were widened (at 4K: left
+  635+340 → 650+500, right 2715+300 → 2698+562, both now starting clear of the platform
+  icon that was reading as a leading glyph, `FrogLodge` → `FFrogLodge`); `ocr.read_name`
+  keeps only the **left-anchored text run** so the banner decor art the wider box now
+  contains is dropped by *position* — it OCRs confidently (`HECOKF` at 0.96, `98` at
+  0.99) and so cannot be filtered on confidence; and `_name_hit` compares a truncated
+  read against the candidate's same-length **prefix**, since containment and plain edit
+  distance both fail once the read's own last character is damaged. Scored on the
+  2026-07-30 detection corpus: left name 5/12 → 12/12 exact, right 11/12 → 12/12.
 - Login: credential login (email/password + age-gate) works; the logged-in signal is the
   **`buckler_id` cookie** (the home page loads when logged out, so a URL check is a false
   positive — `is_authed` checks the cookie). A rejected sign-in has no event either, so

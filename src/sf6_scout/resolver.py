@@ -163,6 +163,12 @@ def _name_hit(candidate: str | None, ocr_name: str | None) -> bool:
     truncation via containment, and allows a small edit distance for clipped glyphs
     (G→C). Short names get no fuzz — one wrong char on a 4-char name is a different
     player; the MR/LP gate downstream is the second lock either way.
+
+    Truncation and glyph damage also arrive *together*: the crop edge lands mid-glyph,
+    so the read is a prefix whose own last character is wrong (2026-07-30 live miss:
+    ``Tomorrow Comes`` read as ``Tomorrow Cor``). Containment misses that, and plain
+    edit distance can't rescue it either — the length gap alone trips the cap — so the
+    last check compares the read against the candidate's *same-length prefix*.
     """
     if not candidate or not ocr_name:
         return False
@@ -173,7 +179,11 @@ def _name_hit(candidate: str | None, ocr_name: str | None) -> bool:
         return True
     shorter = min(len(ca), len(ob))
     limit = 0 if shorter < 6 else 1 if shorter < 12 else 2
-    return limit > 0 and edit_distance(ca, ob, cap=limit) <= limit
+    if limit == 0:
+        return False
+    if edit_distance(ca, ob, cap=limit) <= limit:
+        return True
+    return len(ca) > len(ob) and edit_distance(ca[: len(ob)], ob, cap=limit) <= limit
 
 
 def candidate_queries(name: str) -> list[str]:

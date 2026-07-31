@@ -85,6 +85,37 @@ def test_ocr_result_is_weak():
     assert not OcrResult(name="x", name_confidence=0.8).is_weak(0.5)
 
 
+def test_name_run_keeps_left_anchored_run():
+    # Extents are real 2026-07-30 reads, in the upscaled crop space the boxes use
+    # (an 84px name row at 2.5x -> a 210px line height).
+    run = ocr._name_run
+    h = 210.0
+    # Character art inside a widened name box reads *confidently* — only its distance
+    # from the name gives it away.
+    assert run([("SlimeEva", 1.0, 3, 521), ("HECOKF", 0.959, 756, 1100)], h) == \
+        [("SlimeEva", 1.0, 3, 521)]
+    # Artwork can also land to the right of a short name and be returned first.
+    assert run([("98", 0.987, 1060, 1250), ("Kenyoustop", 1.0, 0, 689)], h) == \
+        [("Kenyoustop", 1.0, 0, 689)]
+    # A faint speck overlapping the name's own box survives the gap walk -> conf floor.
+    assert run([("上手くなりたい", 0.991, 0, 745), ("E", 0.349, 724, 777)], h) == \
+        [("上手くなりたい", 0.991, 0, 745)]
+    # A name that OCRs as two adjacent fragments must stay whole.
+    two = [("oil up no", 0.98, 0, 400), ("diddy", 0.97, 430, 620)]
+    assert run(two, h) == two
+    # The leftmost fragment is kept whatever its confidence — a damaged name still reads.
+    assert run([("T0m0rr", 0.31, 0, 300)], h) == [("T0m0rr", 0.31, 0, 300)]
+    # Engines that report no geometry keep the old join-everything behaviour.
+    assert run([("Daigo", 0.9), ("noise", 0.8)], h) == [("Daigo", 0.9), ("noise", 0.8)]
+
+
+def test_parse_rating_reads_tuples_with_or_without_geometry():
+    # parse_rating shares the engine output with read_name, so it must tolerate the
+    # 4-tuples the paddle/easyocr/tesseract adapters now emit.
+    val, kind, _ = ocr.parse_rating([("M评分1635", 0.92, 0.0, 300.0)])
+    assert val == 1635 and kind == "MR"
+
+
 def test_parse_rating_chinese_ui_ignores_points():
     # "M评分1635  153497积分": the rating is 1635 (MR), NOT the larger 积分 points counter,
     # even though the points read has higher raw confidence.
@@ -224,7 +255,7 @@ def test_resolve_regions_derives_from_packaged_reference():
     s = Settings()
     regions, source = resolve_regions(s, 1920, 1080)
     assert regions is not None and source == "derived-from-reference"
-    assert regions.left.name[0] == round(0.16536458 * 1920)
+    assert regions.left.name[0] == round(0.16927083 * 1920)
     assert [lbl for lbl, _ in regions.sides] == ["left", "right"]
 
 
@@ -232,9 +263,12 @@ def test_reference_round_trips_to_verified_4k():
     # The normalized reference must reproduce the OCR-verified 3840x2160 boxes exactly.
     # Name heights include the +18px bottom extension (2026-07-24) that keeps
     # baseline-hanging '_' inside the crop (0/40 regressions on the raw corpus).
+    # Name widths are the 2026-07-30 widening: the old boxes started on the platform
+    # icon and cut long IDs mid-glyph. Scored 24/24 exact on the detection corpus
+    # (was left 5/12, right 11/12) — see _name_run, which keeps the wider crop clean.
     regions, _ = resolve_regions(Settings(), 3840, 2160)
-    assert regions.left.name == (635, 1812, 340, 80)
-    assert regions.right.name == (2715, 1808, 300, 84)
+    assert regions.left.name == (650, 1812, 500, 80)
+    assert regions.right.name == (2698, 1808, 562, 84)
     assert regions.left.rating == (15, 1992, 260, 58)
     assert regions.right.rating == (3360, 1992, 262, 58)
 
@@ -434,9 +468,11 @@ def test_name_hit_fuzzy():
     assert hit("MiR_BlitZKrieG", "MiRBlitZKrieG")   # dropped separator
     assert hit("MiR_BlitZKrieG", "MiRBlitZKrieC")   # dropped '_' AND clipped G→C
     assert hit("Thinkspaghetti", "Thinkspaghett")   # tail truncation (containment)
+    assert hit("Tomorrow Comes", "Tomorrow Cor")    # truncated AND last glyph damaged
     assert hit("HUNG", "HUNG")
     assert not hit("HANG", "HUNG")                  # short names get zero fuzz
     assert not hit("SomebodyElse", "MiRBlitZKrieC")
+    assert not hit("Tomorrow Never", "Tomorrow Cor")  # prefix fuzz is not a free pass
     assert not hit(None, "x") and not hit("x", None)
 
 
@@ -451,6 +487,21 @@ def test_resolver_retry_ladder_recovers_damaged_name():
         sess, OcrResult(name="MiRBlitZKrieC", rating=1504, rating_kind="MR",
                         name_confidence=1.0), Settings(rating_match_tolerance=25))
     assert res.ok and res.short_id == "MIR" and res.method == "rating-match"
+
+
+def test_resolver_recovers_truncated_name_with_damaged_tail():
+    # Live miss, 2026-07-30: the VS crop cut "Tomorrow Comes" mid-glyph, so OCR read
+    # "Tomorrow Cor" — a prefix whose own last char is wrong. The full read finds
+    # nothing server-side; the tail-trimmed retry does, and must survive the strict
+    # name gate on a prefix match rather than containment.
+    empty = {"fighter_banner_list": []}
+    hit = {"fighter_banner_list": [
+        {"short_id": "TMRW", "fighter_id": "Tomorrow Comes", "master_rating": 1632}]}
+    sess = _FakeSession({"fighter_id=Tomorrow+Cor&": empty, "fighter_id=Tomorrow+Co&": hit})
+    res = resolver.resolve(
+        sess, OcrResult(name="Tomorrow Cor", rating=1632, rating_kind="MR",
+                        name_confidence=0.97), Settings(rating_match_tolerance=25))
+    assert res.ok and res.short_id == "TMRW" and res.method == "rating-match"
 
 
 def test_resolver_window_query_is_strict_on_names():
