@@ -50,7 +50,7 @@ from .tray import ScoutTray, make_app_icon
 from .config import Settings
 from .db import CONFIRMED, RESOLVED, Database
 from .log import get_logger
-from .ocr import OcrAggregator, OcrResult, build_engine, pick_opponent, recognize_regions
+from .ocr import OcrAggregator, OcrResult, engine_for, pick_opponent, recognize_regions
 from .ratelimit import CircuitOpenError
 from .session import BrowserSession, SessionExpiredError
 
@@ -110,38 +110,62 @@ class CaptureWorker(QObject):
             time.sleep(period)
         return None
 
+    def _say(self, message: str) -> None:
+        """Tell the status bar *and* the log.
+
+        Every outcome below used to be status-bar only, so a run that stalled left the
+        log silent between "loading OCR engine" and whatever happened next — there was no
+        way to tell afterwards whether the loop was scouting, had bailed on a missing
+        anchor, or was never getting frames (2026-07-31).
+        """
+        self.status.emit(message)
+        log.info("%s", message)
+
     def _loop(self) -> None:
+        # Say so before blocking: loading the models is by far the longest step of a
+        # start (measured 2026-07-31: ~6.6s warm, ~26s cold, against 0.35s for the
+        # camera and its first frame), and it happens *before* the capturer is created,
+        # so a silent status bar makes the whole wait read as the camera being stuck.
+        # Only the first Start of a launch pays it — engine_for keeps the engine, so a
+        # later Stop/Start is instant unless an OCR setting changed in between.
+        self.status.emit(
+            f"loading the {self.settings.ocr_engine} OCR engine — the first start after "
+            "a launch can take ~30s; the camera opens once it's ready…")
+        started = time.monotonic()
         try:
-            engine = build_engine(
+            engine = engine_for(
                 self.settings.ocr_engine, self.settings.ocr_lang,
                 self.settings.ocr_fallback_lang_list, self.settings.ocr_min_confidence,
             )
         except Exception as e:  # noqa: BLE001 - OCR engine not installed/loadable
-            self.status.emit(f"OCR engine '{self.settings.ocr_engine}' unavailable: {e}")
+            self._say(f"OCR engine '{self.settings.ocr_engine}' unavailable: {e}")
             return
+        log.info("OCR engine ready in %.1fs", time.monotonic() - started)
 
         cap = make_capturer(self.settings.capture_backend)
+        log.info("capture backend: %s (requested %s)",
+                 type(cap).__name__, self.settings.capture_backend)
         period = 1.0 / max(1, self.settings.capture_fps)
         try:
             # Learn the actual capture resolution, then resolve the reading-area boxes for it
             # (exact calibration if present, else scaled from the normalized reference).
             frame = self._first_frame(cap, period)
             if frame is None:
-                self.status.emit("no frames from capture — is SF6 in borderless windowed?")
+                self._say("no frames from capture — is SF6 in borderless windowed?")
                 return
             h, w = frame.shape[:2]
             regions, source = resolve_regions(self.settings, w, h)
             if regions is None:
-                self.status.emit(f"no reading-area for {w}x{h}: {source} (poller still runs)")
+                self._say(f"no reading-area for {w}x{h}: {source} (poller still runs)")
                 return
             matcher = AnchorMatcher.from_regions(regions, self.settings.calibration_dir)
             if matcher is None:
-                self.status.emit(
+                self._say(
                     f"reading-area ready ({w}x{h}, {source}) but no trigger anchor — run "
                     "Calibrate to enable the auto-trigger. Poller still runs."
                 )
                 return
-            self.status.emit(f"scouting ({w}x{h}, {source}) — watching for the loading screen…")
+            self._say(f"scouting ({w}x{h}, {source}) — watching for the loading screen…")
             detected = False
             while not self._stop.is_set():
                 frame = cap.grab()

@@ -116,6 +116,51 @@ def test_parse_rating_reads_tuples_with_or_without_geometry():
     assert val == 1635 and kind == "MR"
 
 
+def test_engine_for_reuses_one_engine_and_tracks_the_configuration(monkeypatch):
+    """The models cost ~700MB and ~6.6s warm to load, so a Start must not rebuild them —
+    but the cache has to notice an OCR setting changing, or SETTINGS silently does
+    nothing, and it must hold only ONE engine rather than 700MB per configuration tried.
+    """
+    built: list[tuple] = []
+
+    def fake_build(engine, lang, fallback_langs=(), threshold=0.55):
+        built.append((engine, lang, tuple(fallback_langs), threshold))
+        return f"engine-{len(built)}"
+
+    monkeypatch.setattr(ocr, "build_engine", fake_build)
+    monkeypatch.setattr(ocr, "_engine_cached", None)
+
+    first = ocr.engine_for("paddle", "en")
+    assert ocr.engine_for("paddle", "en") is first        # a second Start reuses it
+    assert len(built) == 1
+    # ...every input is part of the identity, so changing one really does rebuild.
+    assert ocr.engine_for("paddle", "ch") != first
+    assert ocr.engine_for("paddle", "en", (), 0.9) != first
+    assert len(built) == 3
+    # Single slot: the superseded engine is gone, not parked next to the new one.
+    assert ocr.engine_for("paddle", "en") not in (first,)
+    assert len(built) == 4
+
+
+def test_engine_for_does_not_cache_a_failed_build(monkeypatch):
+    # A failed build must not poison the cache into a silent no-OCR run: the next Start
+    # retries and gets the real error to show.
+    calls: list[int] = []
+
+    def flaky_build(engine, lang, fallback_langs=(), threshold=0.55):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("paddleocr not installed")
+        return "engine"
+
+    monkeypatch.setattr(ocr, "build_engine", flaky_build)
+    monkeypatch.setattr(ocr, "_engine_cached", None)
+
+    with pytest.raises(RuntimeError):
+        ocr.engine_for("paddle", "en")
+    assert ocr.engine_for("paddle", "en") == "engine" and len(calls) == 2
+
+
 def test_parse_rating_chinese_ui_ignores_points():
     # "M评分1635  153497积分": the rating is 1635 (MR), NOT the larger 积分 points counter,
     # even though the points read has higher raw confidence.

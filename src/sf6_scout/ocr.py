@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import difflib
 import re
+import threading
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -262,6 +263,40 @@ def build_engine(
         return primary
     thunks = [(lambda lg=lg: make_engine(engine, lg)) for lg in extras]
     return _MultiLangEngine(primary, thunks, threshold)
+
+
+# Loading the models is the single longest step of starting a scout — measured
+# 2026-07-31 on PP-OCRv6 medium: ~6.6s warm, ~26s cold, against 0.35s for the camera and
+# its first frame. It used to be paid on *every* Start, so a Stop/Start cost it again.
+# The engine holds ~700MB, so the cache is a single slot: a different configuration
+# replaces the old engine rather than accumulating another 700MB beside it.
+_engine_lock = threading.Lock()
+_engine_cached: tuple[tuple, OcrEngine] | None = None
+
+
+def engine_for(
+    engine: str, lang: str, fallback_langs=(), threshold: float = 0.55
+) -> OcrEngine:
+    """:func:`build_engine`, reusing the last one built if the configuration matches.
+
+    Keyed on every input, so changing the engine/language/fallbacks/threshold in SETTINGS
+    really does take effect — a cache that ignored them would silently pin the old models,
+    which is the same stale-copy bug class as a Fighter name that never refreshes.
+
+    A build that raises is *not* cached: the next caller retries and gets the real error
+    rather than inheriting a silent no-OCR run from whoever asked first.
+    """
+    global _engine_cached
+    key = (engine, lang, tuple(fallback_langs), threshold)
+    # Held across the build so two callers can never load two 700MB copies of the same
+    # models; the second waits, then shares the first one's engine.
+    with _engine_lock:
+        if _engine_cached is not None and _engine_cached[0] == key:
+            return _engine_cached[1]
+        _engine_cached = None  # drop the old engine BEFORE building its replacement
+        built = build_engine(engine, lang, fallback_langs, threshold)
+        _engine_cached = (key, built)
+        return built
 
 
 # --------------------------------------------------------------------------- preprocessing
