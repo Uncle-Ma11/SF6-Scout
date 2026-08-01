@@ -364,6 +364,95 @@ def _name_run(reads: list[tuple], line_height: float) -> list[tuple]:
     return run
 
 
+# --------------------------------------------------------------------------- space repair
+# The recogniser decides for itself whether to emit a space, and sometimes drops every
+# one: live 2026-07-31 it read "s a f  s带我去た" as "safs带我去た" (a single fragment at
+# conf 0.99) while keeping the space in "Eternal Ingrid" on the same frame. The gaps are
+# still in the pixels, so they can be measured back out — but only with the neighbouring
+# characters' script in hand, because a Latin pair holding ONE space is exactly as wide
+# as a CJK pair holding NONE (~13px at 4K): CJK glyphs are drawn in fixed-width em boxes
+# and always carry a side bearing. A single threshold would either miss the Latin spaces
+# or invent one between every CJK character.
+#
+# Fractions of the crop height, so they scale with resolution. Measured on the 4K VS
+# screen (84px crop): a space widens a gap by ~9px; Latin glyphs sit 1-8px apart with no
+# space and 13-17px with one — a band, not a ratio, because the base varies with the
+# glyph pair (a narrow "l" bears wider than a round "s") — and CJK glyphs sit 13-16px
+# apart with none.
+_SPACE_STEP = 9 / 84
+_SPACE_MIN_LATIN = 10 / 84
+_SPACE_MIN_CJK = 20 / 84
+_GLYPH_LEVEL = 190  # glyph bodies are near-white over the banner art
+_CJK_RANGES = ((0x3040, 0x30FF), (0x3400, 0x4DBF), (0x4E00, 0x9FFF),
+               (0xF900, 0xFAFF), (0xAC00, 0xD7AF))
+
+
+def _is_cjk(ch: str) -> bool:
+    return any(lo <= ord(ch) <= hi for lo, hi in _CJK_RANGES)
+
+
+def _ink_clusters(gray: np.ndarray, x0: int, x1: int) -> list[tuple[int, int]]:
+    """Column runs carrying glyph ink, within ``[x0, x1)`` of a grayscale crop."""
+    strip = gray[:, max(0, x0):max(x0, x1)]
+    if strip.size == 0:
+        return []
+    on_cols = (strip >= _GLYPH_LEVEL).sum(axis=0) >= max(2, int(0.06 * strip.shape[0]))
+    out: list[tuple[int, int]] = []
+    start: int | None = None
+    for i, on in enumerate(on_cols):
+        if on and start is None:
+            start = i
+        elif not on and start is not None:
+            out.append((start + x0, i + x0))
+            start = None
+    if start is not None:
+        out.append((start + x0, len(on_cols) + x0))
+    return out
+
+
+def _spaces_between(gap: float, left: str, right: str, height: float) -> int:
+    """How many spaces a gap of ``gap`` px means, given who stands on either side."""
+    floor_px = (_SPACE_MIN_CJK if _is_cjk(left) and _is_cjk(right)
+                else _SPACE_MIN_LATIN) * height
+    if gap < floor_px:
+        return 0
+    return int((gap - floor_px) // (_SPACE_STEP * height)) + 1
+
+
+def _restore_spaces(text: str, crop: np.ndarray, reads: list[tuple], upscale: float) -> str:
+    """Re-derive the spacing of ``text`` from the ink gaps in ``crop``.
+
+    Returns ``text`` untouched unless every glyph is accounted for: the ink must resolve
+    into exactly one cluster per character, which a dotted "i", a 川 or two touching
+    glyphs will break. That guard is the whole safety story — it declines rather than
+    guesses, so a read that is already right cannot be disturbed by a bad alignment.
+    """
+    import cv2  # lazy
+
+    chars = text.replace(" ", "")
+    if len(chars) < 2 or crop is None or crop.size == 0:
+        return text
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    h, w = gray.shape[:2]
+    # Confine the scan to the text the fragment run kept, so banner art beyond it can
+    # neither add clusters nor knock the guard out of alignment.
+    extents = [r for r in reads if len(r) >= 4]
+    if extents:
+        x0 = max(0, int(min(r[2] for r in extents) / upscale) - 2)
+        x1 = min(w, int(max(r[3] for r in extents) / upscale) + 2)
+    else:
+        x0, x1 = 0, w
+    clusters = _ink_clusters(gray, x0, x1)
+    if len(clusters) != len(chars):
+        return text
+    out = [chars[0]]
+    for i in range(1, len(chars)):
+        gap = clusters[i][0] - clusters[i - 1][1]
+        out.append(" " * _spaces_between(gap, chars[i - 1], chars[i], h))
+        out.append(chars[i])
+    return "".join(out)
+
+
 def read_name(crop: np.ndarray, engine: OcrEngine, *, upscale: float = 2.5) -> tuple[str, float]:
     """OCR a name region. Names can carry unusual glyphs — keep the raw highest-conf read."""
     img = preprocess(crop, upscale=upscale, binarize=False)
@@ -376,7 +465,9 @@ def read_name(crop: np.ndarray, engine: OcrEngine, *, upscale: float = 2.5) -> t
     text = " ".join(r[0].strip() for r in reads if r[0].strip())
     text = re.sub(r"\s+", " ", text).strip()
     conf = sum(r[1] * max(1, len(r[0])) for r in reads) / sum(max(1, len(r[0])) for r in reads)
-    return text, conf
+    # Spacing comes from the pixels, not the recogniser's opinion of them — but only when
+    # the glyphs line up one-to-one with the ink (see _restore_spaces).
+    return _restore_spaces(text, crop, reads, upscale), conf
 
 
 def parse_rating(

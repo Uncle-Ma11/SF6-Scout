@@ -109,6 +109,68 @@ def test_name_run_keeps_left_anchored_run():
     assert run([("Daigo", 0.9), ("noise", 0.8)], h) == [("Daigo", 0.9), ("noise", 0.8)]
 
 
+def _synthetic_name_strip(widths_and_gaps, height=84):
+    """A grayscale strip with bright blocks of the given widths, separated by the given
+    gaps — i.e. a name whose glyph geometry we control exactly."""
+    import numpy as np
+
+    spans, x = [], 0
+    for i, n in enumerate(widths_and_gaps):
+        if i % 2 == 0:
+            spans.append((x, x + n))
+        x += n
+    img = np.zeros((height, x + 10), dtype=np.uint8)
+    for a, b in spans:
+        img[:, a:b] = 255
+    return img
+
+
+def test_restore_spaces_reads_the_gaps_back_out():
+    """PaddleOCR drops spaces at its own discretion — live 2026-07-31 it returned
+    's a f  s带我去た' as 'safs带我去た' (one fragment, conf 0.99) while keeping the space in
+    'Eternal Ingrid' on the same frame. The gaps survive in the pixels, but only the
+    script of the neighbours can read them: a Latin pair holding ONE space is as wide as
+    a CJK pair holding none, because CJK glyphs carry a side bearing in their em box.
+    """
+    # The real measured geometry of that name at 4K: ink 17 gap 13 ink 22 gap 13 ink 17
+    # gap 22 ink 17 gap 4 ink 39 gap 14 ink 40 gap 13 ink 40 gap 16 ink 36.
+    strip = _synthetic_name_strip([17, 13, 22, 13, 17, 22, 17, 4, 39, 14, 40, 13, 40, 16, 36])
+    assert ocr._restore_spaces("safs带我去た", strip, [], 1.0) == "s a f  s带我去た"
+    #                                                              ^^ the 22px gap is two
+
+    # Same widths, but the run is all CJK: those same 13-16px gaps are side bearings, not
+    # spaces, and inserting any would be wrong.
+    cjk = _synthetic_name_strip([39, 14, 40, 13, 40, 16, 36])
+    assert ocr._restore_spaces("带我去た", cjk, [], 1.0) == "带我去た"
+
+
+def test_restore_spaces_declines_when_the_glyphs_do_not_line_up():
+    # The guard: one ink cluster per character, or the read is left exactly as it was.
+    # A dotted 'i', a 川, or two touching glyphs all break the alignment, and guessing
+    # through it would corrupt reads that are already correct.
+    strip = _synthetic_name_strip([17, 13, 22, 13, 17])          # 3 clusters
+    assert ocr._restore_spaces("abcd", strip, [], 1.0) == "abcd"  # 4 characters
+    assert ocr._restore_spaces("ab", strip, [], 1.0) == "ab"
+    # Degenerate inputs are returned untouched rather than raising.
+    assert ocr._restore_spaces("x", strip, [], 1.0) == "x"
+    assert ocr._restore_spaces("ab", None, [], 1.0) == "ab"
+
+
+def test_spaces_between_is_script_aware():
+    h = 84.0
+    assert ocr._spaces_between(4, "s", "a", h) == 0     # normal Latin letter spacing
+    assert ocr._spaces_between(13, "s", "a", h) == 1
+    assert ocr._spaces_between(22, "f", "s", h) == 2
+    # The collision that forces the rule: the same 13px between CJK glyphs is no space.
+    assert ocr._spaces_between(13, "带", "我", h) == 0
+    assert ocr._spaces_between(16, "去", "た", h) == 0
+    assert ocr._spaces_between(24, "带", "我", h) == 1   # ...but a real one still reads
+    # A latin/CJK hand-off uses the tighter Latin floor (measured 4px, no space).
+    assert ocr._spaces_between(4, "s", "带", h) == 0
+    # Thresholds are fractions of the crop height, so a 1080p crop behaves the same.
+    assert ocr._spaces_between(6.5, "s", "a", 42.0) == 1
+
+
 def test_parse_rating_reads_tuples_with_or_without_geometry():
     # parse_rating shares the engine output with read_name, so it must tolerate the
     # 4-tuples the paddle/easyocr/tesseract adapters now emit.
