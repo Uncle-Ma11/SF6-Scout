@@ -211,9 +211,27 @@ def crop(frame: np.ndarray, box: Box) -> np.ndarray:
 
 @dataclass
 class AnchorSpec:
-    template: str           # filename (relative to calibration dir) of the anchor PNG
+    """The loading-screen trigger: template(s) to look for, where, and how surely.
+
+    ``templates`` holds any *additional* templates, matched any-of alongside ``template``
+    — one per UI language, since the label the trigger keys on is localised. Anything
+    that matches means the VS screen is up, so shipping several costs a little CPU and
+    buys every locale.
+
+    ``source_height`` is the height of the frame the templates were cut from, which lets
+    the matcher rescale them for a capture of any resolution instead of needing one set
+    per screen size.
+    """
+
+    template: str           # filename, resolved against the calibration dir then presets
     roi: Box | None = None  # restrict the search to this region for speed/robustness
     threshold: float = 0.80
+    templates: tuple[str, ...] = ()
+    source_height: int | None = None
+
+    @property
+    def all_templates(self) -> tuple[str, ...]:
+        return (self.template, *self.templates) if self.template else tuple(self.templates)
 
 
 @dataclass
@@ -278,6 +296,10 @@ class Regions:
                 "roi": list(self.anchor.roi) if self.anchor.roi else None,
                 "threshold": self.anchor.threshold,
             }
+            if self.anchor.templates:
+                d["anchor"]["templates"] = list(self.anchor.templates)
+            if self.anchor.source_height:
+                d["anchor"]["source_height"] = self.anchor.source_height
         return d
 
     @classmethod
@@ -286,7 +308,10 @@ class Regions:
         if d.get("anchor"):
             a = d["anchor"]
             roi = tuple(a["roi"]) if a.get("roi") else None
-            anchor = AnchorSpec(template=a["template"], roi=roi, threshold=a.get("threshold", 0.80))
+            anchor = AnchorSpec(template=a["template"], roi=roi,
+                                threshold=a.get("threshold", 0.80),
+                                templates=tuple(a.get("templates") or ()),
+                                source_height=a.get("source_height"))
         if "sides" in d:
             sides = d["sides"]
             left = SideRegions.from_dict(sides["left"])
@@ -326,8 +351,10 @@ def regions_from_reference(ref: dict, width: int, height: int) -> Regions:
     """Scale a NORMALIZED reference (fractions of screen w/h) to absolute-pixel Regions.
 
     SF6's 16:9 UI scales proportionally with resolution, so a single normalized reference
-    derives correct boxes for any 16:9 capture. The derived Regions carry no anchor (the
-    live-trigger template is resolution-specific; calibrate to add one).
+    derives correct boxes for any 16:9 capture — and, since the reference now carries an
+    anchor too, a trigger with it. That is what lets a new user scout without calibrating
+    anything: the boxes come from the fractions, the trigger from the packaged templates,
+    and the resolution from the frame itself.
     """
     def scale(box: list[float]) -> Box:
         x, y, w, h = box
@@ -346,12 +373,23 @@ def regions_from_reference(ref: dict, width: int, height: int) -> Regions:
     left = side("left")
     if left is None:
         raise ValueError("reference has no 'left' side")
+    anchor = None
+    spec = ref.get("anchor") or {}
+    names = list(spec.get("templates") or ())
+    if names:
+        anchor = AnchorSpec(
+            template=names[0],
+            templates=tuple(names[1:]),
+            roi=scale(spec["roi"]) if spec.get("roi") else None,
+            threshold=spec.get("threshold", 0.80),
+            source_height=spec.get("source_height"),
+        )
     return Regions(
         resolution=(width, height),
         left=left,
         right=side("right"),
         rating_kind_hint=ref.get("rating_kind_hint"),
-        anchor=None,
+        anchor=anchor,
     )
 
 
@@ -387,26 +425,82 @@ def resolve_regions(settings, width: int, height: int) -> tuple[Regions | None, 
 # --------------------------------------------------------------------------- anchor matcher
 
 
-class AnchorMatcher:
-    """Template-matches the loading-screen anchor over frames to fire the trigger."""
+# Matching runs at half resolution *when there is detail to spare*: measured 36ms -> 10ms
+# per 4K frame (29% -> 8% of a core at 8fps) while the VS/non-VS margin only narrows from
+# +0.40 to +0.27. The trigger's whole justification is being far cheaper than OCR.
+# But the label is physically small on a small screen — at 720p it is ~14px tall — and
+# halving that leaves 7px, which discriminates nothing (measured: margin collapsed to
+# +0.039 and a menu frame fired). So the halving is dropped once the scaled template
+# would fall under _MIN_TMPL_PX, trading the saving for a usable margin.
+_MATCH_HALF = 0.5
+_MIN_TMPL_PX = 18
+# The same label is drawn at different sizes by rank — the sub-Master line carries one
+# number where Master carries two, so it is set larger. Without this ladder a template
+# cut from one rank scores ~0.45 on another; with it, every rank clears 0.79.
+_SIZE_LADDER = (0.8, 0.9, 1.0, 1.1, 1.25)
 
-    def __init__(self, template_path: Path, roi: Box | None = None, threshold: float = 0.80):
-        tmpl = imread_unicode(template_path, 0)  # 0 = grayscale
-        if tmpl is None:
-            raise FileNotFoundError(f"anchor template not found / unreadable: {template_path}")
-        self._tmpl = tmpl
+
+def find_anchor_file(name: str, calibration_dir: Path) -> Path | None:
+    """A user's own anchor wins; otherwise fall back to the packaged ones."""
+    for base in (Path(calibration_dir), Path(__file__).parent / "presets"):
+        candidate = base / name
+        if candidate.exists():
+            return candidate
+    return None
+
+
+class AnchorMatcher:
+    """Template-matches the loading-screen anchor over frames to fire the trigger.
+
+    Several templates are matched *any-of* (one per UI language), each at a small ladder
+    of sizes around the one implied by ``source_height`` vs the capture's own height. That
+    is what makes a single shipped set work for any resolution and any rank, instead of
+    requiring every user to cut their own.
+    """
+
+    def __init__(self, template_paths, roi: Box | None = None, threshold: float = 0.80,
+                 *, source_height: int | None = None, frame_height: int | None = None):
+        import cv2
+
+        if isinstance(template_paths, (str, Path)):
+            template_paths = [template_paths]
+        raw = []
+        for path in template_paths:
+            tmpl = imread_unicode(path, 0)  # 0 = grayscale
+            if tmpl is None:
+                raise FileNotFoundError(f"anchor template not found / unreadable: {path}")
+            raw.append(tmpl)
+        if not raw:
+            raise ValueError("no usable anchor templates")
+
+        base = (frame_height / source_height) if source_height and frame_height else 1.0
+        nominal = min(t.shape[0] for t in raw) * base
+        self._match_scale = _MATCH_HALF if nominal * _MATCH_HALF >= _MIN_TMPL_PX else 1.0
+        self._tmpls: list[np.ndarray] = []
+        for tmpl in raw:
+            for step in _SIZE_LADDER:
+                factor = base * step * self._match_scale
+                scaled = cv2.resize(tmpl, None, fx=factor, fy=factor,
+                                    interpolation=cv2.INTER_AREA)
+                if scaled.shape[0] >= 6 and scaled.shape[1] >= 6:
+                    self._tmpls.append(scaled)
+        if not self._tmpls:
+            raise ValueError("anchor templates scaled away to nothing")
         self._roi = roi
         self.threshold = threshold
 
     @classmethod
     def from_regions(cls, regions: Regions, calibration_dir: Path) -> "AnchorMatcher | None":
-        if not regions.anchor:
+        spec = regions.anchor
+        if not spec:
             return None
-        return cls(
-            calibration_dir / regions.anchor.template,
-            roi=regions.anchor.roi,
-            threshold=regions.anchor.threshold,
-        )
+        paths = [p for p in (find_anchor_file(n, calibration_dir) for n in spec.all_templates)
+                 if p is not None]
+        if not paths:
+            raise FileNotFoundError(
+                f"anchor template(s) not found: {', '.join(spec.all_templates)}")
+        return cls(paths, roi=spec.roi, threshold=spec.threshold,
+                   source_height=spec.source_height, frame_height=regions.resolution[1])
 
     def score(self, frame: np.ndarray) -> float:
         import cv2
@@ -414,10 +508,18 @@ class AnchorMatcher:
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
         if self._roi:
             gray = crop(gray, self._roi)
-        if gray.shape[0] < self._tmpl.shape[0] or gray.shape[1] < self._tmpl.shape[1]:
+        if gray.size == 0:
             return 0.0
-        res = cv2.matchTemplate(gray, self._tmpl, cv2.TM_CCOEFF_NORMED)
-        return float(cv2.minMaxLoc(res)[1])  # max_val
+        if self._match_scale != 1.0:
+            gray = cv2.resize(gray, None, fx=self._match_scale, fy=self._match_scale,
+                              interpolation=cv2.INTER_AREA)
+        best = 0.0
+        for tmpl in self._tmpls:
+            if gray.shape[0] < tmpl.shape[0] or gray.shape[1] < tmpl.shape[1]:
+                continue
+            res = cv2.matchTemplate(gray, tmpl, cv2.TM_CCOEFF_NORMED)
+            best = max(best, float(cv2.minMaxLoc(res)[1]))  # max_val
+        return best
 
     def matches(self, frame: np.ndarray) -> bool:
         return self.score(frame) >= self.threshold

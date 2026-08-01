@@ -451,6 +451,52 @@ def test_resolve_regions_derives_from_packaged_reference():
     assert [lbl for lbl, _ in regions.sides] == ["left", "right"]
 
 
+def test_reference_ships_a_universal_trigger_so_nobody_has_to_calibrate():
+    """A 16:9 player must get reading boxes AND a trigger with no calibration at all.
+
+    The trigger keys on the POINTS label, the only banner text present at every rank:
+    Master shows 'M评分NNNN  NNNNN积分', Diamond/Platinum only 'NNNNN积分'. A template of
+    the rank label alone fires for Master and nothing else (measured 0.49 on Platinum).
+    """
+    from sf6_scout.capture import AnchorMatcher, find_anchor_file
+
+    for w, h in ((3840, 2160), (2560, 1440), (1920, 1080), (1280, 720)):
+        regions, source = resolve_regions(Settings(calibration_dir=Path("no-such-dir")), w, h)
+        assert source == "derived-from-reference"
+        assert regions.anchor is not None, f"{w}x{h} derived no trigger"
+        # One template per UI language, matched any-of, and every one is packaged.
+        names = regions.anchor.all_templates
+        assert len(names) >= 2
+        for name in names:
+            assert find_anchor_file(name, Path("no-such-dir")) is not None, name
+        # The search spans the FULL width: you are always on screen, so your own rank's
+        # label is always present on one side or the other whatever the opponent's rank.
+        x, _y, box_w, _h = regions.anchor.roi
+        assert x == 0 and box_w == w
+        m = AnchorMatcher.from_regions(regions, Path("no-such-dir"))
+        assert m is not None and m.threshold == pytest.approx(0.66)
+
+
+def test_anchor_matcher_rescales_templates_for_the_capture_resolution():
+    # The packaged templates are cut from a 4K frame; a 1080p player's label is half the
+    # size. Without rescaling the shipped trigger would only work on 4K screens.
+    from sf6_scout.capture import AnchorMatcher
+
+    src = Path(__file__).resolve().parents[1] / "src" / "sf6_scout" / "presets"
+    tmpl = src / "anchor-points-zh.png"
+    # Compared at equal match scale, so the rescaling is what is being measured (at 4K
+    # the halving and the resolution ratio cancel out, which is exactly the intent).
+    at_1080 = AnchorMatcher([tmpl], source_height=2160, frame_height=1080)
+    at_720 = AnchorMatcher([tmpl], source_height=2160, frame_height=720)
+    assert at_1080._match_scale == at_720._match_scale == 1.0
+    assert max(t.shape[0] for t in at_720._tmpls) < max(t.shape[0] for t in at_1080._tmpls)
+    big = AnchorMatcher([tmpl], source_height=2160, frame_height=2160)
+    # Half-resolution matching is dropped when the label is physically small: at 720p it
+    # is ~14px tall and halving that discriminates nothing (margin fell to +0.04).
+    assert big._match_scale == 0.5
+    assert AnchorMatcher([tmpl], source_height=2160, frame_height=720)._match_scale == 1.0
+
+
 def test_reference_round_trips_to_verified_4k():
     # The normalized reference must reproduce the OCR-verified 3840x2160 boxes exactly.
     # Name heights include the +18px bottom extension (2026-07-24) that keeps

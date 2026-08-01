@@ -220,6 +220,23 @@ throw) and centralised constants. Confirm each in a logged-in **headed** browser
   invisible automatically (`SF6_HIDE_BROWSER`, default on): launched off-screen, no
   taskbar/Alt-Tab entry, parked minimized, auto-revealed only for manual login
   (CAPTCHA/2FA). Set `SF6_HIDE_BROWSER=false` to watch it while debugging.
+- **The loading-screen trigger ships with the app — 16:9 players never calibrate.** The
+  reading boxes were always derived from the normalized reference (they reproduce a
+  hand-calibrated 4K profile *byte-identically*); what forced calibration was the anchor,
+  a cropped bitmap. It is now packaged, and keyed on the **points label** — the only text
+  on the banner present at every rank. Master shows `M评分NNNN  NNNNN积分`, Diamond and
+  Platinum show only `NNNNN积分`, so a template of the rank label fires for Master **and
+  nothing else**: the old hand-cut `M评分` anchor scored **0.49 on Platinum, i.e. no
+  trigger at all**, meaning the scout only ever worked when the left player was Master.
+  One template per UI language (`积分`, `LP`) is matched any-of over the **full width**,
+  so either player's line can fire — you are always on screen, so your own rank's label
+  is always there whatever the opponent's rank. Each is tried at a ladder of sizes
+  (the sub-Master line is drawn larger) around the one implied by your capture
+  resolution, which is what makes one packaged set work on any screen. Measured over 25
+  VS frames (zh Master/High Master/Platinum/Diamond + en Master) and 2 non-VS frames
+  (mid-match, menu tip): **25/25 fire, 0/2 false, at 4K/1440p/1080p/720p**, margin +0.22
+  to +0.40, for 6–7% of a core at 8fps. Calibration remains for non-16:9, a
+  non-maximised window, or a UI language not yet packaged.
 - **dxcam hands out one camera per output, not one per caller** (live 2026-07-31):
   `dxcam.create()` is a *singleton* — a second call logs "DXCamera instance already
   exists … returning existing instance" and hands back the first camera. So the scouting

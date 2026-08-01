@@ -1,8 +1,15 @@
 {
   "_note": "NORMALIZED reading-area reference (fractions of screen width/height), derived from the OCR-verified 3840x2160 measurement. The scout scales these to whatever resolution the capture actually is, so it adapts to any 16:9 monitor with no per-resolution calibration. Verified by OCR at 3840x2160 / 2560x1440 / 1920x1080 / 1280x720 (downscaled). Assumes SF6's 16:9 UI fills the screen (no letterboxing) — non-16:9 (ultrawide/16:10) needs explicit calibration. Boxes target the PLAYER NAME (top line) and the 'M评分NNNN' rating. No anchor here (the live trigger template is resolution-specific; run `sf6-scout calibrate` to enable auto-trigger).",
   "_note_name_boxes": "Name boxes widened 2026-07-30 (at 4K: left 635+340 -> 650+500, right 2715+300 -> 2698+562). The old boxes started ON the platform icon, which OCR'd as a leading glyph ('FrogLodge' -> 'FFrogLodge'), and ended too early, cutting long IDs mid-glyph so the last character came back WRONG rather than merely missing ('Tomorrow Comes' -> 'Tomorrow Cor', which defeats the resolver's substring search). Widening is only safe because ocr.read_name now keeps the left-anchored text run and drops the banner art that shares the crop — that art OCRs confidently ('HECOKF' at 0.96, '98' at 0.99), so it cannot be filtered on confidence. Scored on the 2026-07-30 detection corpus: left 5/12 -> 12/12 exact, right 11/12 -> 12/12.",
+  "_note_anchor": "UNIVERSAL loading-screen trigger, so a 16:9 player never has to calibrate. Keyed on the POINTS label, which is the only text on the banner present at every rank — Master shows 'M评分NNNN  NNNNN积分' and Diamond/Platinum show just 'NNNNN积分', so a template of the rank label alone fires only for Master (measured 0.49 on Platinum = no trigger at all). One template per UI language, matched any-of, each tried at a small ladder of sizes because the sub-Master line is drawn larger. Measured 2026-07-31 over 25 VS frames (zh Master/High Master/Platinum/Diamond + en Master) and 2 non-VS frames (mid-match, menu tip): VS 0.799-1.000, non-VS 0.529 max. Threshold 0.66 sits in that gap. roi is [x,y,w,h] as fractions and spans the full width so EITHER player's line can fire — you are always on screen, so your own rank's label is always there.",
   "aspect": "16:9",
   "rating_kind_hint": "MR",
+  "anchor": {
+    "templates": ["anchor-points-zh.png", "anchor-points-en.png"],
+    "roi": [0.0, 0.91435185, 1.0, 0.03703704],
+    "threshold": 0.66,
+    "source_height": 2160
+  },
   "sides": {
     "left": {
       "name": [0.16927083, 0.83888889, 0.13020833, 0.03703704],
