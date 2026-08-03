@@ -1,15 +1,18 @@
 """Configuration — pydantic-settings validated at startup.
 
-Env vars use the ``SF6_`` prefix (see ``.env.example``). Paths default to ``./data``
-and ``./calibration`` relative to the current working directory and are created on
-first access. Region/anchor calibration is stored *per profile* under
-``calibration/`` (gitignored); shipped presets live in the package under
-``presets/`` and are copied out on demand.
+Env vars use the ``SF6_`` prefix (see ``.env.example``). Writable state — ``.env``,
+``data/`` and ``calibration/`` — lives under :func:`app_root`, which is the working
+directory from source and a per-user folder in a packaged build. Directories are created
+on first access. Region/anchor calibration is stored *per profile* under ``calibration/``
+(gitignored); shipped presets live in the package under ``presets/`` and are read from
+there directly.
 """
 
 from __future__ import annotations
 
 import functools
+import os
+import sys
 from pathlib import Path
 from typing import Literal
 
@@ -20,11 +23,38 @@ OcrEngine = Literal["paddle", "easyocr", "tesseract"]
 CaptureBackend = Literal["dxcam", "mss"]
 PlayMode = Literal["rank", "casual", "hub"]
 
+APP_DIR_NAME = "sf6-scout"
+
+
+def app_root() -> Path:
+    """Where this installation keeps the files it writes.
+
+    From source this is the working directory — ``Path()``, so every default below is
+    byte-identical to the plain relative path it used to be, and running from a checkout
+    behaves exactly as it always has.
+
+    A frozen build cannot use the working directory. Windows hands a double-clicked
+    executable whatever cwd its shortcut carries (often ``C:\\Windows\\System32``), so
+    ``./data`` would land somewhere arbitrary and ``.env`` would be looked for somewhere
+    the user never put it; and if the app is installed under Program Files, its own folder
+    is not writable without elevation. LOCALAPPDATA is the per-user, always-writable,
+    survives-a-reinstall answer, and is where a Windows app is expected to keep this.
+    """
+    if not getattr(sys, "frozen", False):
+        return Path()
+    base = os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local"
+    return Path(base) / APP_DIR_NAME
+
+
+def default_env_file() -> Path:
+    """The ``.env`` this installation reads and writes back to."""
+    return app_root() / ".env"
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="SF6_",
-        env_file=".env",
+        env_file=str(default_env_file()),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -58,8 +88,10 @@ class Settings(BaseSettings):
     )
 
     # --- paths -------------------------------------------------------------
-    data_dir: Path = Path("data")
-    calibration_dir: Path = Path("calibration")
+    # default_factory, not a bare default: app_root() has to be asked at construction so a
+    # frozen build resolves against LOCALAPPDATA rather than baking in an import-time cwd.
+    data_dir: Path = Field(default_factory=lambda: app_root() / "data")
+    calibration_dir: Path = Field(default_factory=lambda: app_root() / "calibration")
 
     # --- OCR ---------------------------------------------------------------
     ocr_engine: OcrEngine = "paddle"

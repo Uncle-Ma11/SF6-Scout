@@ -1849,6 +1849,46 @@ def test_legibility_verdict_dates_the_recovery_not_the_peak():
     assert _legibility_verdict([], 12) is None
 
 
+def test_writable_paths_follow_the_install_kind(monkeypatch, tmp_path):
+    """A packaged build cannot keep its state next to the working directory.
+
+    Windows hands a double-clicked exe whatever cwd its shortcut carries — often
+    System32 — so `./data` would land somewhere arbitrary and `.env` would be searched for
+    somewhere the user never put it. From source, though, the relative paths are exactly
+    right, and changing them would move every developer's data. So: identical to before
+    when running from a checkout, LOCALAPPDATA when frozen."""
+    import sys
+    from pathlib import Path
+
+    from sf6_scout import config as cfg
+
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    assert cfg.app_root() == Path()
+    # The point of returning Path() rather than Path.cwd(): these stay *relative*, byte
+    # for byte what they were before this existed.
+    assert cfg.app_root() / "data" == Path("data")
+    assert cfg.default_env_file() == Path(".env")
+    s = cfg.Settings()
+    assert s.data_dir == Path("data") and s.calibration_dir == Path("calibration")
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert cfg.app_root() == tmp_path / cfg.APP_DIR_NAME
+    assert cfg.default_env_file() == tmp_path / cfg.APP_DIR_NAME / ".env"
+    frozen = cfg.Settings()
+    assert frozen.data_dir == tmp_path / cfg.APP_DIR_NAME / "data"
+    assert frozen.data_dir.is_absolute()
+
+    # First launch of a packaged build: the app folder does not exist yet, and .env.touch()
+    # would raise rather than create it.
+    from sf6_scout import settings_store as ss
+
+    assert not cfg.app_root().exists()
+    fresh, err = ss.save_changes({"capture_fps": 5})
+    assert err is None and fresh is not None
+    assert cfg.default_env_file().exists()
+
+
 def test_read_rating_does_not_binarize_the_plate():
     """Otsu needs a bimodal crop and the rating plate is a translucent panel over the
     character render, which often is not. Scored on the 24 rating crops of the 2026-08-02

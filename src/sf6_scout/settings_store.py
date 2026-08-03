@@ -24,7 +24,7 @@ from pathlib import Path
 from dotenv import get_key, set_key, unset_key
 from pydantic import ValidationError
 
-from .config import Settings
+from .config import Settings, default_env_file
 from .log import get_logger
 
 log = get_logger("settings_store")
@@ -92,13 +92,19 @@ def shadowed_by_environ(changes: dict) -> list[str]:
 
 
 def save_changes(
-    changes: dict, env_path: Path | str = Path(".env")
+    changes: dict, env_path: Path | str | None = None
 ) -> tuple[Settings | None, str | None]:
     """Write ``changes`` to the env file, validate, roll back on error.
 
+    ``env_path`` defaults to the one this installation reads from — the working directory
+    from source, LOCALAPPDATA in a packaged build. It has to be asked for at call time
+    rather than bound as a default argument, which would freeze the answer at import.
+
     Returns ``(fresh_settings, None)`` on success or ``(None, error_text)`` after
     restoring the previous file content for every touched key."""
-    env_path = Path(env_path)
+    env_path = Path(env_path) if env_path is not None else default_env_file()
+    # First launch of a packaged build has no app folder yet, and touch() will not make one.
+    env_path.parent.mkdir(parents=True, exist_ok=True)
     env_path.touch(exist_ok=True)
     previous: dict[str, str | None] = {}
     for name, value in changes.items():
