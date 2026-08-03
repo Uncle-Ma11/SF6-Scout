@@ -39,10 +39,13 @@ dev = ["pytest>=8.0", "ruff>=0.4"]
 sf6-scout = "sf6_scout.cli:main"
 
 [tool.hatch.build.targets.wheel]
+# The presets (anchor templates, reference.json, spinner icons) live inside the package
+# directory, so this line already ships them. Do NOT add a force-include for them: it
+# offers the same files at the same archive path a second time and hatchling refuses to
+# build the wheel at all ("A second file is being added to the wheel archive at the same
+# path"). The editable install and the sdist both survived it, which is why it went
+# unnoticed — only a real wheel build trips.
 packages = ["src/sf6_scout"]
-
-[tool.hatch.build.targets.wheel.force-include]
-"src/sf6_scout/presets" = "sf6_scout/presets"
 
 [tool.ruff]
 line-length = 100
