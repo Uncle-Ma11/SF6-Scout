@@ -216,6 +216,54 @@ class Database:
             row = cur.fetchone()
         return _row_to_dict(row)
 
+    def known_players(self) -> list[dict[str, Any]]:
+        """This session's CONFIRMED opponents that already have stats on file.
+
+        Their rows carry the opponent's *real* Fighter ID — the fetch wrote it, whether the
+        row started from an OCR read or from the battle-log poller. That makes them a local
+        answer to a mangled read of somebody already played today; see
+        ``ScoutController._known_short_id``. Newest first, so a re-encounter matches against
+        the freshest copy.
+        """
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT * FROM opponents WHERE session_id=? AND resolution>=? "
+                "AND short_id IS NOT NULL AND stats_json IS NOT NULL "
+                "ORDER BY last_seen_at DESC",
+                (self.session_id, CONFIRMED),
+            )
+            rows = cur.fetchall()
+        return [_row_to_dict(r) for r in rows if r is not None]  # type: ignore[misc]
+
+    def claim_unresolved(self, short_id: str, within_ms: int) -> dict[str, Any] | None:
+        """Attach ``short_id`` to the newest still-unresolved OCR row, if it is recent.
+
+        An unresolved row has no short_id, so ``get_by_short_id`` can never reach it. Left
+        alone it stays orphaned for the life of the session while the poller confirms some
+        *other* row for the same player — live 2026-08-02 that happened twice in one
+        session ('Conscript' and 'FishBird'), and both times the card the player saw came
+        from the older row's long-stale blob. The window stops a forgotten row from
+        swallowing an unrelated match an hour later.
+        """
+        cutoff = _now_ms() - max(0, within_ms)
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT id FROM opponents WHERE session_id=? AND resolution=? "
+                "AND short_id IS NULL AND first_seen_at>=? "
+                "ORDER BY first_seen_at DESC LIMIT 1",
+                (self.session_id, UNRESOLVED, cutoff),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            row_id = int(row["id"])
+            self._conn.execute(
+                "UPDATE opponents SET short_id=?, resolution=?, last_seen_at=? WHERE id=?",
+                (short_id, CONFIRMED, _now_ms(), row_id),
+            )
+            self._conn.commit()
+            return self.get_row(row_id)
+
     def get_row(self, row_id: int) -> dict[str, Any] | None:
         with self._lock:
             cur = self._conn.execute("SELECT * FROM opponents WHERE id=?", (row_id,))

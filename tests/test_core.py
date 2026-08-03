@@ -1727,6 +1727,73 @@ def test_next_data_read_waits_for_attached_not_visible():
     assert seen and all(kw.get("state") == "attached" for kw in seen)
 
 
+def test_claim_unresolved_heals_the_orphaned_row():
+    """An unresolved row carries no short_id, so get_by_short_id can never reach it. Left
+    alone it stays orphaned for the whole session while the poller confirms some *other* row
+    for the same player — which is how both 'Conscript' and 'FishBird' ended the 2026-08-02
+    session at resolution 0 while the card came from a 75-minute-old blob."""
+    db = _temp_db()
+    rid = db.record_ocr("Conscript", 1539, "MR", None, 1.0)
+    assert db.get_row(rid)["resolution"] == UNRESOLVED
+
+    healed = db.claim_unresolved("2709203796", 10 * 60 * 1000)
+    assert healed and healed["id"] == rid
+    assert healed["short_id"] == "2709203796" and healed["resolution"] == CONFIRMED
+    # Idempotent: the poller re-reports the same opponent every tick until the next match.
+    assert db.claim_unresolved("2709203796", 10 * 60 * 1000) is None
+
+    # A row from long before this match must not be swallowed by it.
+    stale = db.record_ocr("Ghost", 1400, "MR", None, 1.0)
+    db._conn.execute("UPDATE opponents SET first_seen_at=0 WHERE id=?", (stale,))
+    db._conn.commit()
+    assert db.claim_unresolved("9999999999", 10 * 60 * 1000) is None
+    assert db.get_row(stale)["resolution"] == UNRESOLVED
+    db.close()
+
+
+def test_known_short_id_answers_from_this_sessions_own_history():
+    """Both live misses were players the app had already scouted and confirmed that session.
+
+    Fuzzy on the name but only with a rating to corroborate it; exact when the rating is
+    gone. Each failure satisfies one half: 'Conscript' lost its leading word to a washed-out
+    plate but kept MR1539, twelve points off the rating on file for 'FallenConscript';
+    'FishBird' lost its rating entirely and read its name perfectly, then drowned in 100
+    search candidates with no tiebreaker left.
+    """
+    pytest.importorskip("PySide6", reason="controller is a QObject")
+    from PySide6.QtWidgets import QApplication
+
+    from sf6_scout.app import ScoutController
+
+    _app = QApplication.instance() or QApplication([])  # noqa: F841 - lifetime
+    db = _temp_db()
+    # Poller-created rows: no OCR name at all, but the fetch wrote the real Fighter ID.
+    db.set_stats(db.create_for_short_id("2709203796"),
+                 {"name": "FallenConscript", "rating": 1551, "rating_kind": "MR"}, {"r": 1})
+    db.set_stats(db.create_for_short_id("2749201247"),
+                 {"name": "FishBird", "rating": 1517, "rating_kind": "MR"}, {"r": 1})
+    ctl = ScoutController(_FakeSession({}), db, Settings(_env_file=None))
+
+    hit = ctl._known_short_id(OcrResult(name="Conscript", rating=1539, rating_kind="MR"))
+    assert hit and hit[0] == "2709203796" and hit[1] == "FallenConscript"
+
+    hit = ctl._known_short_id(OcrResult(name="FishBird", rating=None))
+    assert hit and hit[0] == "2749201247"
+
+    # Fuzzy AND ratingless is the one combination that must not match — that is how a
+    # mangled read would inherit an unrelated player's row.
+    assert ctl._known_short_id(OcrResult(name="Conscript", rating=None)) is None
+    # A rating that disagrees outright is not the same player either.
+    assert ctl._known_short_id(
+        OcrResult(name="Conscript", rating=1200, rating_kind="MR")) is None
+    # An unconfirmed guess is not evidence: only CONFIRMED rows may answer.
+    guess = db.record_ocr("Someone", 1500, "MR", None, 1.0)
+    db.set_resolved(guess, "1111111111", RESOLVED)
+    db.set_stats(guess, {"name": "Someone", "rating": 1500, "rating_kind": "MR"}, {})
+    assert ctl._known_short_id(OcrResult(name="Someone", rating=1500, rating_kind="MR")) is None
+    db.close()
+
+
 def test_legibility_and_the_clearest_crop_bank():
     """The plates are translucent panels over the character render, so a bright costume
     behind one erases the text while the frame looks fine — and a washed plate returns a

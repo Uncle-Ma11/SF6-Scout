@@ -544,6 +544,24 @@ class ScoutController(QObject):
         self.cardReady.emit({"name": ocr.name, "rating": ocr.rating,
                              "rating_kind": ocr.rating_kind, "_stage": "detected"})
 
+        # Ask this session's own history before asking the network. Every confirmed row
+        # carries the opponent's REAL Fighter ID, so a read the OCR mangled today is often
+        # already on file under its true spelling. Live 2026-08-02: 'FishBird' had been
+        # resolved *and* poller-confirmed 75 minutes earlier, and the second encounter
+        # still went to the search, came back with 100 candidates and no rating to break
+        # the tie, and resolved to nothing. Local, instant, and the poller still gets the
+        # last word.
+        known = self._known_short_id(ocr)
+        if known:
+            short_id, real_name, cached = known
+            self.db.set_resolved(row_id, short_id, RESOLVED)
+            self.statusMessage.emit(
+                f"already scouted this session: {real_name} -> {short_id}")
+            if cached:
+                self._display(cached, short_id)  # instant; the fetch below refreshes it
+            self._fetch_and_display(row_id, short_id)
+            return
+
         self._set_state("RESOLVING")
         try:
             res = resolver.resolve(self.session, ocr, self.settings)
@@ -566,11 +584,61 @@ class ScoutController(QObject):
     def on_screen_left(self) -> None:
         self._set_state("IN-MATCH")  # card stays up through the set
 
+    def _known_short_id(self, ocr: OcrResult) -> tuple[str, str, dict | None] | None:
+        """Match this read against a Fighter ID already confirmed in this session.
+
+        Fuzzy on the name — the same test the resolver applies to search candidates — but
+        only when a rating is there to corroborate it; with no rating the name has to match
+        exactly. The asymmetry is deliberate, and each live failure satisfies one half of
+        it: 'Conscript' lost its leading word but kept MR1539, twelve points off the rating
+        on file for 'FallenConscript', while 'FishBird' lost its rating outright and read
+        its name perfectly. Neither needs the loose case where both are in doubt, and
+        allowing it would let one mangled read inherit another player's row.
+        """
+        if not ocr.name:
+            return None
+        # The stored rating came from a profile fetched earlier in this session, so it has
+        # had time to move; give it more room than the search-candidate tolerance.
+        tol = self.settings.rating_match_tolerance * 2
+        for row in self.db.known_players():
+            stats = row.get("stats") or {}
+            real, short_id = stats.get("name"), row.get("short_id")
+            if not real or not short_id:
+                continue
+            if ocr.rating is None:
+                if resolver.normalize_name(str(real)) != resolver.normalize_name(ocr.name):
+                    continue
+            else:
+                if not resolver.name_hit(str(real), ocr.name):
+                    continue
+                known_rating = stats.get("rating")
+                known_kind = stats.get("rating_kind")
+                if known_rating is None or (known_kind and ocr.rating_kind
+                                            and known_kind != ocr.rating_kind):
+                    continue
+                if abs(int(known_rating) - ocr.rating) > tol:
+                    continue
+            return str(short_id), str(real), stats
+        return None
+
     # ---- from PollerWorker -----------------------------------------------
+    _HEAL_WINDOW_MS = 10 * 60 * 1000  # a VS screen and its battle-log entry, generously
+
     @Slot(str)
     def on_poll_opponent(self, short_id: str) -> None:
         if not short_id:
             return
+        # Heal first. An unresolved OCR row has no short_id, so no lookup below can ever
+        # reach it: left alone it stays orphaned for the whole session while the poller
+        # confirms some *other* row for the same player. Live 2026-08-02 that happened
+        # twice, and both times the card came from the older row's stale blob (75 minutes
+        # stale, in the FishBird case) instead of a fresh fetch against the row that the
+        # player was actually looking at.
+        healed = self.db.claim_unresolved(short_id, self._HEAL_WINDOW_MS)
+        if healed:
+            log.info("battle-log filled in unresolved read %r -> %s",
+                     healed.get("name"), short_id)
+            self.historyChanged.emit()
         if short_id == self._current_short_id:
             self.confirmed.emit(True)
             row = self.db.get_by_short_id(short_id)
