@@ -30,7 +30,10 @@ _DIGIT_FIXUPS = str.maketrans({"O": "0", "o": "0", "l": "1", "I": "1", "|": "1",
 # NOT the rating and its 6-digit value must not be mistaken for one.
 _MR_TOKENS = ("MR", "评分", "MASTER")
 _LP_TOKENS = ("LP", "LEAGUE")
-_POINTS_TOKENS = ("积分", "POINT", "PTS")
+# Bare 积, not 积分: the rating box is narrow enough to clip the label's second glyph, and
+# a cut "16675积" has to be recognised as the points counter it is (see the Master-only
+# gate at the end of parse_rating). Nothing on a Master plate carries 积 but the counter.
+_POINTS_TOKENS = ("积", "POINT", "PTS")
 # Above this, a number is the 积分 points counter (≫ any real MR ~1000-3000 or LP ≤ ~30000).
 _RATING_MAX = 50_000
 
@@ -479,11 +482,18 @@ def parse_rating(
     labels, and scores candidate numbers so the rating wins over the much larger 积分
     points counter — by penalising points-labelled / out-of-range values and nudging
     toward the typical MR band. Also recovers the MR when, at low resolution, the first
-    points digit merges onto it ("M评分16132" -> 1613), since MR is always 4 digits.
-    ``kind_hint`` lets that recovery fire even when the engine didn't read the 评分 label
-    (e.g. a digits-only crop). Returns ``(value, kind, confidence)``.
+    points digit merges onto it ("M评分16132" -> 1613), since MR is always 4 digits — but
+    only on a crop that actually carried an MR label, never on ``kind_hint`` alone.
+    ``kind_hint`` says what the calibration *expects*; a sub-Master screen shows LP in the
+    same box, and letting an expectation drive the recovery turns "16675" into a
+    plausible-looking MR1667. Returns ``(value, kind, confidence)``.
     """
     kind: str | None = None
+    # Did the crop actually carry an MR label anywhere, as opposed to the caller merely
+    # expecting one? Computed over every read up front, because the label and the digits
+    # can come back as separate fragments in either order.
+    has_mr_label = any(
+        any(tok in str(text).upper() for tok in _MR_TOKENS) for text, *_rest in reads)
     candidates: list[tuple[int, float, float]] = []  # (value, confidence, score)
     for text, conf, *_extent in reads:
         upper = text.upper()  # .upper() leaves CJK label chars (评分/积分) unchanged
@@ -511,12 +521,21 @@ def parse_rating(
             candidates.append((val, conf, score))
             # MR is always 4 digits; if points digits merged onto it ("16132"), recover the
             # MR as the leading 4 (but never from the labelled 积分 counter itself).
-            if (kind or kind_hint) == "MR" and len(digits) > 4 and not points_label:
+            if has_mr_label and len(digits) > 4 and not points_label:
                 pref = int(digits[:4])
                 candidates.append((pref, conf, conf + (0.25 if 1000 <= pref <= 3500 else 0.0)))
     if not candidates:
         return None, kind, 0.0
     best_value, best_conf, _ = max(candidates, key=lambda c: c[2])
+    # MASTER ONLY, by the user's call 2026-08-02: reading accuracy and latency beat rank
+    # coverage. An MR is always 4 digits, so a value that isn't cannot be one — it is a
+    # sub-Master screen where the box holds LP instead, and the parser would otherwise
+    # hand back that LP labelled "MR" (16675 -> a plausible-looking MR1667). A fabricated
+    # MR is worse than no MR: it lands inside the resolver's +/-25 band and selects a
+    # real, wrong player, silently. Unknown makes the resolver demand a unique name match
+    # and, failing that, defer to the battle-log poller — which is the correct outcome.
+    if (kind or kind_hint) == "MR" and not (1000 <= best_value <= 9999):
+        return None, kind, 0.0
     return best_value, kind, best_conf
 
 

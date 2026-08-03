@@ -242,11 +242,32 @@ def test_parse_rating_recovers_mr_when_points_digit_merges():
     # 4 digits, so recover 1613 (not 16132). The 6-digit 积分 counter must NOT be truncated.
     val, kind, _ = ocr.parse_rating([("M评分16132", 0.95)])
     assert val == 1613 and kind == "MR"
-    val, _, _ = ocr.parse_rating([("16132", 0.95)], kind_hint="MR")   # digits-only + hint
-    assert val == 1613
+    # The label and the digits may come back as separate fragments, in either order.
+    val, kind, _ = ocr.parse_rating([("16132", 0.95), ("M评分", 0.9)])
+    assert val == 1613 and kind == "MR"
     # A real 6-digit points number with its label is still rejected, not truncated to 4.
     val, _, _ = ocr.parse_rating([("M评分1635", 0.9), ("153497积分", 0.95)])
     assert val == 1635
+
+
+def test_parse_rating_refuses_to_invent_an_mr_for_a_sub_master_screen():
+    """MASTER ONLY, by the user's call 2026-08-02: accuracy and latency beat rank coverage.
+
+    Below Master the same box holds LP, and LP is 5-6 digits. Every way that read can
+    arrive has to come back as *unknown* rather than as a plausible 4-digit MR, because a
+    fabricated MR lands inside the resolver's +/-25 band and silently selects a real, wrong
+    player — strictly worse than no rating, which merely makes the resolver demand a unique
+    name and otherwise defer to the battle-log poller.
+    """
+    for read in ("16675积分", "16675积", "16675"):   # label whole, label clipped by the box, gone
+        val, _, _ = ocr.parse_rating([(read, 0.99)], kind_hint="MR")
+        assert val is None, f"{read!r} was turned into a rating"
+    # The hint alone must not drive the merged-digit recovery: with no MR label on the crop
+    # there is nothing to distinguish a merged MR from an LP that simply is five digits.
+    assert ocr.parse_rating([("16132", 0.95)], kind_hint="MR")[0] is None
+    # ...while a genuine Master read is untouched, hint or no hint.
+    assert ocr.parse_rating([("M评分1638 233220积分", 0.99)], kind_hint="MR")[0] == 1638
+    assert ocr.parse_rating([("1638", 0.99)], kind_hint="MR")[0] == 1638
 
 
 def test_parse_rating_lp_label():
