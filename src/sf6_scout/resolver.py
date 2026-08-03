@@ -60,6 +60,11 @@ _LP_KEYS = ("league_point", "lp")
 # How many candidates we're willing to expand with a banner fetch when search lacks rating.
 _MAX_BANNER_EXPANSIONS = 5
 
+# When the OCR read is LONGER than a candidate's name, how much of the read the candidate
+# must still cover to count as a hit. Decor adds a word or two; it does not leave a
+# six-letter candidate explaining a seventeen-character read.
+_MIN_COVER = 0.6
+
 
 @dataclass
 class Candidate:
@@ -176,7 +181,17 @@ def _name_hit(candidate: str | None, ocr_name: str | None) -> bool:
     ca, ob = _normalize_name(candidate), _normalize_name(ocr_name)
     if not ca or not ob:
         return False
-    if ca == ob or ob in ca or ca in ob:
+    if ca == ob or ob in ca:
+        return True
+    # The read also comes back LONGER than the true name: banner artwork butts up against
+    # the name plate at the same size and baseline and OCRs as extra glyphs (live
+    # 2026-08-02, "BadGiefPlayer4" + decor -> "BadGiefPlayer4EOK"). That contamination
+    # lands on an EDGE, so an *interior* match is not evidence of anything — accepting one
+    # let a real stranger whose whole name is "Player" win the 8-char window query, and the
+    # overlay showed their stats. Require the candidate to sit at one end of the read and
+    # to account for most of it. Head contamination is real too (the platform icon bled in
+    # as "FFrogLodge"), which is why a suffix counts as well as a prefix.
+    if ca in ob and (ob.startswith(ca) or ob.endswith(ca)) and len(ca) >= _MIN_COVER * len(ob):
         return True
     shorter = min(len(ca), len(ob))
     limit = 0 if shorter < 6 else 1 if shorter < 12 else 2
@@ -185,6 +200,12 @@ def _name_hit(candidate: str | None, ocr_name: str | None) -> bool:
     if edit_distance(ca, ob, cap=limit) <= limit:
         return True
     return len(ca) > len(ob) and edit_distance(ca[: len(ob)], ob, cap=limit) <= limit
+
+
+# Public aliases: the controller reuses both to match a fresh OCR read against a Fighter ID
+# already on file for this session, before it goes anywhere near the network.
+name_hit = _name_hit
+normalize_name = _normalize_name
 
 
 # Where a name can gain or lose a separator without the OCR noticing. The recogniser

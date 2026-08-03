@@ -1640,6 +1640,23 @@ def test_ratelimit_backoff_and_breaker():
 # 2026-08-02 live session: three failed detections in one sitting, five fixes.
 # BadGiefPlayer4 -> a stranger's stats; FallenConscript -> no card; FishBird -> unresolved.
 # ==========================================================================================
+def test_name_hit_rejects_a_stranger_buried_inside_a_contaminated_read():
+    """The banner artwork butts up against the name plate — same size, same baseline, a 6px
+    gap — so it OCRs as extra glyphs on the end of the name ("BadGiefPlayer4" -> read
+    "BadGiefPlayer4EOK"). Contamination lands on an EDGE, so an *interior* match proves
+    nothing: accepting one let a real player whose whole name is "Player" win the 8-char
+    window query, pass the +/-25 rating gate on a two-point coincidence, and put a
+    stranger's stats on the overlay with nothing to signal doubt."""
+    assert resolver.name_hit("Player", "BadGiefPlayer4EOK") is False
+    assert resolver.name_hit("Bad", "BadGiefPlayer4EOK") is False      # an edge, but tiny
+    # ...while every read the guard is *not* aimed at still resolves.
+    assert resolver.name_hit("BadGiefPlayer4", "BadGiefPlayer4EOK")    # decor on the tail
+    assert resolver.name_hit("FrogLodge", "FFrogLodge")                # icon bled onto the head
+    assert resolver.name_hit("FallenConscript", "Conscript")           # read is the shorter one
+    assert resolver.name_hit("MiR_BlitZKrieG", "MiRBlitZKrieC")        # separator + clipped glyph
+    assert resolver.name_hit("Tomorrow Comes", "Tomorrow Cor")         # truncated mid-glyph
+
+
 def test_read_rating_does_not_binarize_the_plate():
     """Otsu needs a bimodal crop and the rating plate is a translucent panel over the
     character render, which often is not. Scored on the 24 rating crops of the 2026-08-02
