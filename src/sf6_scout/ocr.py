@@ -385,6 +385,21 @@ def _name_run(reads: list[tuple], line_height: float) -> list[tuple]:
 _SPACE_STEP = 9 / 84
 _SPACE_MIN_LATIN = 10 / 84
 _SPACE_MIN_CJK = 20 / 84
+
+# One cluster holding TWO glyphs is the failure a count guard cannot see. Live 2026-08-03,
+# "EGO_D3ATH" was read correctly by the recogniser and then corrupted to "EGO_D  3ATH":
+# the underscore lights 3 pixel rows against a 5-row bar so it left no cluster at all, and
+# on that frame "E" and "O" each split in two while "A"+"T" merged — two errors against
+# two, so the totals matched at 9 and every character was charged to the wrong ink. The
+# 27px hole the underscore left was billed to the "D|3" pair, and all five search queries
+# then carried the injected spaces (0 candidates; the poller healed it 2m34s later).
+#
+# A merged pair runs ~2x a single glyph, so this is really "no cluster holds two". Measured
+# max/median: 1.02-1.81 across correctly-aligned live reads, 1.38 on the Latin+CJK mix of
+# "s a f  s带我去た" (the case this whole pass exists for), 2.57 on the frame that corrupted.
+# No *minimum* is imposed: "i", "l" and "." legitimately run 0.30x the median, so a floor
+# would reject well-aligned reads for containing thin letters.
+_MAX_CLUSTER_RATIO = 2.0
 _GLYPH_LEVEL = 190  # glyph bodies are near-white over the banner art
 _CJK_RANGES = ((0x3040, 0x30FF), (0x3400, 0x4DBF), (0x4E00, 0x9FFF),
                (0xF900, 0xFAFF), (0xAC00, 0xD7AF))
@@ -429,6 +444,10 @@ def _restore_spaces(text: str, crop: np.ndarray, reads: list[tuple], upscale: fl
     into exactly one cluster per character, which a dotted "i", a 川 or two touching
     glyphs will break. That guard is the whole safety story — it declines rather than
     guesses, so a read that is already right cannot be disturbed by a bad alignment.
+
+    The count alone is not enough, though: a merge and a split cancel out, leaving the
+    total right and the alignment wrong (see ``_MAX_CLUSTER_RATIO``). So the widths have
+    to be plausible for single glyphs too.
     """
     import cv2  # lazy
 
@@ -447,6 +466,10 @@ def _restore_spaces(text: str, crop: np.ndarray, reads: list[tuple], upscale: fl
         x0, x1 = 0, w
     clusters = _ink_clusters(gray, x0, x1)
     if len(clusters) != len(chars):
+        return text
+    widths = [c[1] - c[0] for c in clusters]
+    median = float(np.median(widths))
+    if median <= 0 or max(widths) > _MAX_CLUSTER_RATIO * median:
         return text
     out = [chars[0]]
     for i in range(1, len(chars)):

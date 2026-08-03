@@ -125,6 +125,17 @@ def _synthetic_name_strip(widths_and_gaps, height=84):
     return img
 
 
+def _clusters_to_strip(clusters, height=84):
+    """Same idea, but the ink runs are given as absolute (start, end) pixel spans — which
+    is how a real frame's clusters are measured, so a live geometry can be replayed."""
+    import numpy as np
+
+    img = np.zeros((height, max(b for _, b in clusters) + 10), dtype=np.uint8)
+    for a, b in clusters:
+        img[:, a:b] = 255
+    return img
+
+
 def test_restore_spaces_reads_the_gaps_back_out():
     """PaddleOCR drops spaces at its own discretion — live 2026-07-31 it returned
     's a f  s带我去た' as 'safs带我去た' (one fragment, conf 0.99) while keeping the space in
@@ -154,6 +165,37 @@ def test_restore_spaces_declines_when_the_glyphs_do_not_line_up():
     # Degenerate inputs are returned untouched rather than raising.
     assert ocr._restore_spaces("x", strip, [], 1.0) == "x"
     assert ocr._restore_spaces("ab", None, [], 1.0) == "ab"
+
+
+def test_restore_spaces_declines_when_a_cluster_holds_two_glyphs():
+    """The count guard alone is not safe: a merge and a split cancel out, leaving the
+    total right and every character charged to the wrong ink.
+
+    Live 2026-08-03, 'EGO_D3ATH' was recognised correctly (conf 0.9995) and then rewritten
+    to 'EGO_D  3ATH'. The underscore lights 3 pixel rows against a 5-row bar so it left no
+    cluster at all; on that frame 'E' and 'O' each split in two while 'A'+'T' merged — 9
+    clusters for 9 characters. The 27px hole the underscore left was then billed to the
+    'D|3' pair, all five search queries carried the injected spaces, and the player went
+    unresolved for 2m34s until the battle-log poller healed it.
+    """
+    # The reconstructed geometry of that frame, in the crop's own pixel space.
+    ego = _clusters_to_strip(
+        [(12, 20), (23, 33), (36, 66), (70, 82), (86, 103),      # E|E G O|O  (E and O split)
+         (130, 160), (163, 186), (189, 248), (250, 278)])        # D 3 A+T H  (A and T merged)
+    # 9 clusters, 9 characters — the count guard passes it. The widths do not: the merged
+    # 'A'+'T' runs 59px against a 23px median (2.57x), which no single glyph does.
+    assert ocr._restore_spaces("EGO_D3ATH", ego, [], 1.0) == "EGO_D3ATH"
+
+    # ...while the read this whole pass exists for still goes through. Its Latin+CJK mix
+    # is the widest *legitimate* spread on record and still only reaches 1.38x.
+    safs = _synthetic_name_strip(
+        [17, 13, 22, 13, 17, 22, 17, 4, 39, 14, 40, 13, 40, 16, 36])
+    assert ocr._restore_spaces("safs带我去た", safs, [], 1.0) == "s a f  s带我去た"
+
+    # No *minimum* width is imposed: 'i', 'l' and '.' legitimately run 0.30x the median,
+    # and rejecting a read for containing a thin letter would gut the pass for nothing.
+    thin = _clusters_to_strip([(10, 40), (44, 53), (57, 87)])     # 30, 9, 30 -> 0.30x median
+    assert ocr._restore_spaces("olo", thin, [], 1.0) == "olo"
 
 
 def test_spaces_between_is_script_aware():
