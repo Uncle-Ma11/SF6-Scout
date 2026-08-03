@@ -69,7 +69,17 @@ class Settings(BaseSettings):
     # Comma-separated extra language models tried ONLY when the primary read is weak — for
     # the long tail of names in other scripts (e.g. "korean,cyrillic,arabic,te,ka").
     ocr_fallback_langs: str = ""
-    ocr_upscale: float = Field(default=2.5, ge=1.0, le=5.0)
+    # Recognition time scales almost linearly with this, and it is ~90% of time-to-card:
+    # read_name 1041ms + read_rating 515ms at 2.5x, times capture_frames_per_detection
+    # times two sides. Measured 2026-08-03 over the 90 name and 90 rating crops in the
+    # detection corpus, every read at 2.0x is BYTE-IDENTICAL to 2.5x while costing 31%
+    # less (1698 -> 1171 ms per call, 6.8s -> 4.7s per detection).
+    #
+    # 2.0 is the floor, not a starting point for further tuning — below it the reads that
+    # break are precisely the ones earlier fixes recovered: at 1.5x "ufo cult" loses its
+    # real space (feeding the glyph-gap repair its worst input) and "Harumaki" gains decor;
+    # at 1.0x the FishBird rating goes MR1537 -> None, undoing the Otsu removal.
+    ocr_upscale: float = Field(default=2.0, ge=1.0, le=5.0)
     # Minimum confidence below which a read is treated as "weak" (retry / defer to poller).
     ocr_min_confidence: float = Field(default=0.55, ge=0.0, le=1.0)
 
