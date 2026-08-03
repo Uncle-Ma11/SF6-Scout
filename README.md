@@ -174,7 +174,12 @@ throw) and centralised constants. Confirm each in a logged-in **headed** browser
       route) carry `fighter_banner_list[]` with `personal_info.{short_id,fighter_id}`,
       `favorite_character_league_info.{master_rating,league_point}`,
       `favorite_character_name` — MR/LP included, so no banner expansion needed. The
-      name match is **substring**, which also absorbs tail-truncated OCR names. → `resolver.py`.
+      name match absorbs **tail-truncated** OCR names. It does **not** appear to match
+      mid-name: live 2026-07-31 the token query `Lobster` returned 0 candidates for
+      `Iraq Lobster`, and live 2026-08-02 `Conscript` never returned `FallenConscript`
+      (the poller had to name him). Treat it as **prefix / word-start** until a direct
+      test says otherwise — a read that lost its *leading* word is unreachable by search
+      and has to defer to the poller. → `resolver.py`.
 - [x] **`/play` Results JSON** — **confirmed against a live page.** `fighter_banner_info`
       (`personal_info.fighter_id`, `favorite_character_id`, `favorite_character_league_info`,
       `main_circle.circle_name`) + `play` (`character_win_rates[]`, `character_win_rates_by_rival_character[]`).
@@ -269,6 +274,122 @@ throw) and centralised constants. Confirm each in a logged-in **headed** browser
   read against the candidate's same-length **prefix**, since containment and plain edit
   distance both fail once the read's own last character is damaged. Scored on the
   2026-07-30 detection corpus: left name 5/12 → 12/12 exact, right 11/12 → 12/12.
+- **The VS-onset flash** (live 2026-08-02, the cause of 2 of that session's 3 failed
+  detections). The name region is **opaque** — white text with a dark outline drawn onto
+  the character render, no translucent panel — and it reads fine over the brightest art in
+  the game: `raw_images/white_name_plate.png`, the whitest plate on file, reads `AAAAAA` at
+  conf **1.000**. What destroys a read is a bright effect lasting a few **milliseconds** at
+  the start of the VS moment, which lands exactly when the anchor fires and capture begins.
+  It is a *screenshot-timing collision*, not a property of the plate, costume or stage.
+  Catching it produces a **confidently wrong** read, not a weak one: `FallenConscript` came
+  back as `Conscript` (leading word gone) at conf **1.00**, and on another detection the
+  rating came back empty and the resolver lost its only tiebreaker. The trigger cannot see
+  it either — it matches a bottom-left corner nowhere near the name, and both bad frames
+  scored ~0.99. Fix: `ocr.legibility()` (mean |gray − blur|) and `CaptureWorker._on_screen`
+  now **sample frames before reading them**, banking the clearest crops seen and spending
+  the OCR budget on those. Measuring all four regions is 0.8ms against ~1.2s for one
+  recognise pass, so waiting the flash out is nearly free. Live 2026-08-03 across **30
+  traces** (34 reads, all resolved): per-frame means #1 9.3, #2 8.9, #3 9.4, #4 9.5, #5
+  13.3, #6 15.6 — the flash spans the first four frames (~0.4s) and clears around #5, and
+  29 of 30 recover to ≥1.5× their darkest. It is *not* pinned to the opening frame: the
+  darkest frame is #3 in 10 of the 30, and in 9 of them frame #1 was clean and the dip
+  arrived after it. (An earlier 18-trace sample from the same day read the flash as
+  confined to frames #1–#2 and gone by #3; the larger sample supersedes it.)
+  **The floor is an early-exit signal, never a rejection** — a
+  region that never clears it is still read, because a bad read beats no read. It has to
+  work that way regardless, because the score cannot tell damage from brevity: it is a mean
+  over the crop, so `flux` (7.2) and `Caea` (9.0) sit in the same band as the genuinely
+  destroyed `Conscript` (2.7) while reading perfectly. The metric is only meaningful
+  ranking the *same* region across frames.
+  `SF6_OCR_LEGIBILITY_FLOOR` / `SF6_CAPTURE_READ_BUDGET_S`.
+- **Time-to-card is ~90% OCR** (measured 2026-08-03). Per sampled frame: scoring all four
+  regions 0.8ms, the anchor template match 2.2ms, and a hardcoded 120ms sleep — 123ms
+  total, so sampling three frames costs **0.4s**. One `recognize_regions` pass costs
+  **~1.2s** (`read_name` 63%, `read_rating` 31%), and it runs
+  `capture_frames_per_detection` × 2 sides times. Recognition scales almost linearly with
+  `SF6_OCR_UPSCALE`, so that setting is the main latency lever: across the 90 name and 90
+  rating crops in the corpus, **2.0× is byte-identical to 2.5×** for 31% less time (6.8s →
+  4.7s per detection), and the default moved accordingly. 2.0 is a floor, not a starting
+  point — below it the reads that break are the ones earlier fixes recovered (`ufo cult`
+  loses its real space at 1.5×; the FishBird rating goes `MR1537` → `None` at 1.0×).
+- **Banner decor abutting the name** (live 2026-08-02) — the 2026-07-30 position rule has
+  a limit. A Zangief banner rendered `ЕСОКРУШИМЫЙ` at the *same size and baseline* with a
+  **6px** gap after `BadGiefPlayer4`, so `_name_run`'s 0.75×line-height threshold could
+  never cut it and the read became `BadGiefPlayer4EOK`. Two resolver-side guards, since
+  position had failed: `_name_hit` no longer accepts a candidate matched *inside* a longer
+  read — contamination lands on an **edge**, so the candidate must be a prefix or suffix
+  and must cover ≥60% of the read (without this, a real player whose entire name is
+  `Player` won the 8-char window query, passed the ±25 rating gate on a 2-point
+  coincidence, and put a stranger's stats on the overlay); and `candidate_queries` now
+  offers the read **minus its trailing token**, because decor appends a *word*, not a
+  character, so the old one-char trim landed three glyphs short of the real name. Colour
+  does separate them within a frame (name strokes achromatic at R−B ≈ −1, lum 173; decor
+  chromatic at R−B +60, lum 76) but the absolute values drift frame to frame (name R−B
+  ranged −23…+25 across one session), so any colour rule must be *relative* — noted as the
+  durable fix if the resolver guards prove insufficient.
+- **A space the OCR never dropped** (live 2026-08-03) — the glyph-gap space repair
+  corrupted a read it should have left alone. `EGO_D3ATH` was recognised *correctly* at
+  conf 0.9995 and reached the card as `EGO_D  3ATH`. The underscore lights **3 pixel rows**
+  against `_ink_clusters`' 5-row bar, so it left no cluster at all; on that frame `E` and
+  `O` each split in two while `A`+`T` merged, so the totals matched at 9 = 9 and the
+  one-cluster-per-character guard passed on an alignment that was wrong by two positions.
+  The 27px hole the underscore left was then billed to the `D|3` pair. All five queries
+  carried the injected spaces and returned 0 candidates; the poller healed it 2m34s later.
+  A count is not an alignment: a merge and a split cancel. `_restore_spaces` now also
+  requires the cluster widths to be plausible for *single* glyphs — none wider than
+  **2.0×** the median, which is really "no cluster holds two". Measured max/median is
+  1.02–1.81 on correctly-aligned live reads and 1.38 on the Latin+CJK mix of
+  `s a f  s带我去た` (the read this pass exists for, still repaired), against 2.57 on the
+  frame that corrupted. No *minimum* is imposed — `i`, `l` and `.` legitimately run 0.30×
+  the median. Lowering the row bar to reveal thin glyphs was tried and **rejected on
+  measurement**: it makes neighbours merge instead (across 64 crops the count-match rate
+  fell 15 → 3, and `AAAAAA` collapsed from 6 clusters to 1). Because spacing fails in both
+  directions, `candidate_queries` now also offers the **de-spaced** read, second — a name
+  whose spaces are real matches on the full read first, so it costs a search only when the
+  spacing is already in doubt.
+- **Detection dumps save every crop that was read**, not just the clearest — `_on_screen`
+  OCRs `capture_frames_per_detection` (6) crops per plate and the aggregator keeps the
+  highest-confidence *text*, so the winner can come from any of them. Saving only the first
+  made the failure above unreproducible: replaying the dump returned the correct name,
+  because the crop that produced the bad read was never written. Extra crops land as
+  `<side>-<field>-2.png`…; the clearest keeps the plain name. ~0.8 MB per dump on top of
+  the 2.2 MB frame. `tools/replay_detection.py` reads them all and flags when the winning
+  text did not come from the clearest crop — the signature of this class of bug, since
+  confidence is scored *before* the spacing pass rewrites the text.
+- **Sub-Master ratings are deliberately unsupported** (product call 2026-08-02: reading
+  accuracy and latency beat rank coverage). Below Master the same box shows LP, which is
+  5–6 digits, and the parser used to hand that back labelled `MR` — `16675` → a
+  plausible-looking `MR1667`. A **fabricated** MR is worse than none: it lands inside the
+  resolver's ±25 band and silently selects a real, wrong player. `parse_rating` now returns
+  **unknown** unless the value is a 4-digit MR, treats a box-clipped `积` as the points
+  counter it is, and fires the merged-digit recovery only on a crop that actually carried
+  an MR label — never on `kind_hint` alone, which says what the calibration *expects*, not
+  what is on screen. Unknown makes the resolver demand a unique name match and otherwise
+  defer to the poller, which is the correct outcome.
+- **The `__NEXT_DATA__` fallback had never worked** (root-caused 2026-08-02). Every
+  `no __NEXT_DATA__ at …` warning in the log — battle-log polls, whoami, the 62s stall that
+  once broke sign-out — was one bug: `wait_for_selector("#__NEXT_DATA__")` used Playwright's
+  default `state="visible"`, and a `<script>` tag is **never** visible, so the wait burned
+  its whole timeout (3×20s) on a page that was carrying the data all along. The page-shape
+  dump proved it: tag present, replay fields present, read "failed". `state="attached"`
+  returns in ~10ms. Reproducible offline against `page.set_content()` — no Buckler, no WAF.
+  The data route is still the primary path; this only fixes the fallback it drops to.
+- **Unresolved rows could never be healed** (2026-08-02). An unresolved row has no
+  `short_id`, so `get_by_short_id` cannot reach it: the poller would confirm some *other*
+  row for the same player and the OCR row stayed orphaned for the life of the session —
+  twice in one session, and both times the card shown came from the older row's stale blob
+  (75 minutes stale in one case) instead of a fresh fetch. `db.claim_unresolved()` now
+  attaches the poller's authoritative id to the newest unresolved row within a 10-minute
+  window, so the record matches what actually happened and the fetch targets the right row.
+- **The resolver never asked its own database** (2026-08-02). `FishBird` had been resolved
+  *and* poller-confirmed 75 minutes earlier in the same session; the re-encounter still went
+  to the network, came back with 100 candidates, and — its rating lost to a washed plate —
+  resolved to nothing. `ScoutController._known_short_id` now matches the read against the
+  **real Fighter ID** already on file (which poller-created rows carry even though they have
+  no OCR name) before any search: fuzzy on the name when a rating corroborates it, exact
+  when the rating is missing. Fuzzy *and* ratingless is refused — that is how one mangled
+  read would inherit another player's row. Local, instant, and the poller still has the
+  last word.
 - Login: credential login (email/password + age-gate) works; the logged-in signal is the
   **`buckler_id` cookie** (the home page loads when logged out, so a URL check is a false
   positive — `is_authed` checks the cookie). A rejected sign-in has no event either, so
