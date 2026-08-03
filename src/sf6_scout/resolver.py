@@ -242,12 +242,33 @@ def candidate_queries(name: str) -> list[str]:
     ``Lobster`` is a substring of the real name and the windows can never be. They cost
     nothing on a clean read — the tokens of an unbroken name dedupe against it.
 
+    Spacing fails in BOTH directions, so the ladder has to cover both. A dropped space is
+    handled by the word tokens below. A *gained* one is the mirror image and needs the
+    opposite move — live 2026-08-03 a clean "EGO_D3ATH" reached the search as
+    "EGO_D  3ATH" (the glyph-gap space repair mis-aligned on a merged cluster), and every
+    query carried the two spaces, so all five came back empty even though the downstream
+    name gate is separator-insensitive and would have accepted the player. The de-spaced
+    read goes second, right behind the full one: on a name whose spaces are real the full
+    read already matched and this is never reached, so it costs a search only when the
+    spacing is in doubt anyway.
+
     Everything under the 4-char search minimum is dropped.
     """
-    raw = [name, name[:-1]]
-    # Longest first: the more specific the token, the fewer candidates come back.
-    tokens = sorted((t for t in _TOKEN_BOUNDARY_RE.split(name) if t), key=len, reverse=True)
-    raw.extend(tokens[:2])
+    raw = [name, re.sub(r"\s+", "", name), name[:-1]]
+    ordered = [t for t in _TOKEN_BOUNDARY_RE.split(name) if t]
+    pool = list(ordered)
+    # Banner decor does not append a character, it appends a WORD, so the read *minus its
+    # last token* is the query that reaches the real player ("BadGiefPlayer4EOK" ->
+    # "BadGiefPlayer4"). The one-char trim above cannot get there — it is three glyphs
+    # short — while the tokens alone offer "Player", which is somebody else's entire name.
+    # On a clean read the trimmed head just dedupes against the tokens.
+    if len(ordered) > 1:
+        cut = name.rfind(ordered[-1])
+        if cut > 0:
+            pool.append(name[:cut].strip())
+    # Longest first: the more specific the query, the fewer candidates come back — which
+    # also ranks a de-contaminated head above the bare token a stranger may own outright.
+    raw.extend(sorted(pool, key=len, reverse=True)[:2])
     if len(name) >= 10:
         raw.append(name[-9:-1])
         raw.append(name[1:9])

@@ -893,7 +893,9 @@ def test_candidate_queries_survive_a_separator_the_ocr_got_wrong():
     assert "Lodge" in q("FFrogLodge")
     # A clean name costs nothing extra: its own token is the read, and dedupes.
     assert q("Bobette") == ["Bobette", "Bobett"]
-    assert q("9 Graves") == ["9 Graves", "9 Grave", "Graves"]
+    # A name holding a real space also gets the de-spaced retry (see the test below), but
+    # behind the full read — which is what matches, so the retry is never reached.
+    assert q("9 Graves") == ["9 Graves", "9Graves", "9 Grave", "Graves"]
     # Sub-minimum tokens are still dropped (the endpoint needs 4 chars).
     assert all(len(x) >= 4 for x in q("A B Cd Efgh"))
     # A script change is a word boundary too. Live 2026-07-31: "s a f s带我去た" read as
@@ -904,6 +906,30 @@ def test_candidate_queries_survive_a_separator_the_ocr_got_wrong():
     # into pieces below the 4-char minimum. This one yields no tokens at all — just the
     # read and its tail-trimmed retry.
     assert q("上手くなりたい") == ["上手くなりたい", "上手くなりた"]
+
+
+def test_candidate_queries_recover_a_name_that_gained_a_space():
+    """The mirror of a dropped space, and the one the ladder had no answer for.
+
+    Live 2026-08-03 the glyph-gap space repair mis-aligned on a merged cluster and turned
+    a correctly-recognised 'EGO_D3ATH' into 'EGO_D  3ATH'. Every query carried the two
+    spaces, so all five came back empty — even though the name gate downstream is
+    separator-insensitive and would have accepted the player on sight.
+    """
+    q = resolver.candidate_queries
+    queries = q("EGO_D  3ATH")
+    # The de-spaced read is the true name here, and it goes second — behind only the read
+    # itself, so the recovery costs one search rather than falling through the ladder.
+    assert queries[0] == "EGO_D  3ATH"
+    assert queries[1] == "EGO_D3ATH"
+    # The gate was never the problem: it already collapses separators.
+    assert resolver.name_hit("EGO_D  3ATH", "EGO_D3ATH")
+    # A name whose spaces are REAL still leads with the full read, so the de-spaced retry
+    # is never reached — it costs a search only when the spacing is already in doubt.
+    assert q("Iraq Lobster")[0] == "Iraq Lobster"
+    assert "IraqLobster" in q("Iraq Lobster")
+    # A read with no whitespace gains no extra query: the de-spaced form dedupes away.
+    assert q("Bobette") == ["Bobette", "Bobett"]
 
 
 def test_resolver_recovers_a_name_whose_space_the_ocr_dropped():
@@ -1655,6 +1681,18 @@ def test_name_hit_rejects_a_stranger_buried_inside_a_contaminated_read():
     assert resolver.name_hit("FallenConscript", "Conscript")           # read is the shorter one
     assert resolver.name_hit("MiR_BlitZKrieG", "MiRBlitZKrieC")        # separator + clipped glyph
     assert resolver.name_hit("Tomorrow Comes", "Tomorrow Cor")         # truncated mid-glyph
+
+
+def test_candidate_queries_reach_the_name_under_the_decor():
+    """Decor does not append a character, it appends a WORD, so the one-char trim lands three
+    glyphs short of the real name while the bare tokens offer somebody else's whole name."""
+    q = resolver.candidate_queries("BadGiefPlayer4EOK")
+    assert "BadGiefPlayer4" in q, q
+    assert q.index("BadGiefPlayer4") < q.index("Player"), q  # specific first: fewer candidates
+    # A clean read gains nothing it did not already have: the trimmed head dedupes away and
+    # the token order (longest first) is untouched.
+    iraq = resolver.candidate_queries("IraqLobster")
+    assert iraq[0] == "IraqLobster" and iraq.index("Lobster") < iraq.index("Iraq")
 
 
 def test_read_rating_does_not_binarize_the_plate():
