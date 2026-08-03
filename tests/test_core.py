@@ -1695,6 +1695,38 @@ def test_candidate_queries_reach_the_name_under_the_decor():
     assert iraq[0] == "IraqLobster" and iraq.index("Lobster") < iraq.index("Iraq")
 
 
+def test_next_data_read_waits_for_attached_not_visible():
+    """``#__NEXT_DATA__`` is a <script> tag and script tags are never *visible*, so
+    Playwright's default state can never be satisfied — the wait burns its entire timeout on
+    a page that has been carrying the data all along. Live 2026-08-02 the page-shape dump
+    proved it: tag present, replay fields present, and the read still 'failed' after 3x20s.
+    This fallback had therefore never once worked, and every failure also cost the single
+    browser thread a minute it owed to the next resolve."""
+    import json as _json
+
+    from sf6_scout.session import BrowserSession
+
+    seen: list[dict] = []
+
+    class _Loc:
+        def text_content(self):
+            return _json.dumps({"props": {"pageProps": {"battle_log": [1]}}})
+
+    class _Page:
+        def wait_for_selector(self, selector, **kw):
+            seen.append(kw)
+            if kw.get("state") != "attached":
+                raise TimeoutError(f"{selector} is a script tag; it never becomes visible")
+
+        def locator(self, selector):
+            return _Loc()
+
+    s = BrowserSession.__new__(BrowserSession)
+    s._page = _Page()
+    assert s._read_next_data("https://example/battlelog")["props"]["pageProps"]["battle_log"]
+    assert seen and all(kw.get("state") == "attached" for kw in seen)
+
+
 def test_read_rating_does_not_binarize_the_plate():
     """Otsu needs a bimodal crop and the rating plate is a translucent panel over the
     character render, which often is not. Scored on the 24 rating crops of the 2026-08-02

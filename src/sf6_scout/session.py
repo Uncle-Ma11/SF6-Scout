@@ -331,7 +331,14 @@ class BrowserSession:
         data: dict = {}
         for i in range(attempts):
             try:
-                self._page.wait_for_selector("#__NEXT_DATA__", timeout=_DEFAULT_TIMEOUT_MS)
+                # state="attached", NOT the default "visible": #__NEXT_DATA__ is a <script>
+                # tag, which is never visible, so the default waits out the full timeout on
+                # a page that is carrying the data all along. That is why this fallback had
+                # never once succeeded — every miss logged below was really 3x20s spent
+                # waiting for a hidden element to become visible (proven 2026-08-02 against
+                # a live battle-log page whose HTML did contain the tag and the replays).
+                self._page.wait_for_selector(
+                    "#__NEXT_DATA__", timeout=_DEFAULT_TIMEOUT_MS, state="attached")
                 content = self._page.locator("#__NEXT_DATA__").text_content()
                 data = json.loads(content) if content else {}
             except Exception as e:  # noqa: BLE001 - schema/timing tolerant
@@ -607,7 +614,8 @@ class BrowserSession:
     def _read_page_props_once(self) -> dict:
         """pageProps from the current page, one attempt, short timeout, {} on any miss."""
         try:
-            self._page.wait_for_selector("#__NEXT_DATA__", timeout=self._LIGHT_READ_MS)
+            self._page.wait_for_selector(
+                "#__NEXT_DATA__", timeout=self._LIGHT_READ_MS, state="attached")
             content = self._page.locator("#__NEXT_DATA__").text_content()
             data = json.loads(content) if content else {}
         except Exception as e:  # noqa: BLE001 - absence is an expected outcome here
