@@ -81,6 +81,15 @@ class Settings(BaseSettings):
     anchor_match_threshold: float = Field(default=0.80, ge=0.0, le=1.0)
     # How many frames to OCR across the loading window before picking best-confidence.
     capture_frames_per_detection: int = Field(default=6, ge=1, le=30)
+    # Stroke energy a plate crop must carry before it is worth OCR'ing at all — the plates
+    # are translucent over the character render, and a bright costume behind one erases the
+    # text without touching confidence. Live 2026-08-02: washed 3-9, readable 28-51.
+    # 0 disables the gate entirely (read every frame, as before).
+    ocr_legibility_floor: float = Field(default=12.0, ge=0.0)
+    # How long a detection may keep re-grabbing while a plate stays washed out. Spent only
+    # when something is actually unreadable; a clean loading screen never touches it. On
+    # expiry every side is read anyway, so this can delay a card but never lose one.
+    capture_read_budget_s: float = Field(default=5.0, ge=0.0, le=30.0)
     # Save each detection (frame + crops + reads) under data/debug/ — newest 12 kept.
     # Confidently-wrong OCR is invisible live; a dump makes the edge case reproducible.
     debug_save_detections: bool = True

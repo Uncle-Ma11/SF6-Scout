@@ -324,6 +324,27 @@ def preprocess(crop: np.ndarray, *, upscale: float = 2.5, binarize: bool = False
     return gray
 
 
+def legibility(crop: np.ndarray | None) -> float:
+    """How much glyph *edge* a plate crop still carries — its stroke energy.
+
+    The loading screen draws the name and rating plates as translucent panels over the
+    character render, so a bright costume or an intro effect behind a plate can wash the
+    text away entirely while the frame as a whole looks perfectly fine. Measured live
+    2026-08-02: a destroyed plate scores 3-9 where a readable one scores 28-51, a clean
+    5-10x separation. Nothing else in the pipeline can see this — recogniser confidence
+    is blind to it (the washed-out ``Conscript``, missing its whole first word, came back
+    at conf 1.00) and so is the trigger, which matches a corner of the screen nowhere near
+    the plates. One blur and a mean, cheap enough to run on every crop of every frame.
+    """
+    import cv2  # lazy
+
+    if crop is None or crop.size == 0:
+        return 0.0
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    gray = gray.astype(np.float32)
+    return float(np.abs(gray - cv2.GaussianBlur(gray, (0, 0), 9)).mean())
+
+
 # --------------------------------------------------------------------------- field readers
 
 

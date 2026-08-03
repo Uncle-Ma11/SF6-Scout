@@ -50,7 +50,14 @@ from .tray import ScoutTray, make_app_icon
 from .config import Settings
 from .db import CONFIRMED, RESOLVED, Database
 from .log import get_logger
-from .ocr import OcrAggregator, OcrResult, engine_for, pick_opponent, recognize_regions
+from .ocr import (
+    OcrAggregator,
+    OcrResult,
+    engine_for,
+    legibility,
+    pick_opponent,
+    recognize_regions,
+)
 from .ratelimit import CircuitOpenError
 from .session import BrowserSession, SessionExpiredError
 
@@ -64,6 +71,56 @@ _SAMPLE_CARD = {
                      "drive_impact_to_drive_impact": 0.2, "throw_count": 1.8,
                      "received_throw_count": 1.4, "throw_tech": 0.7},
 }
+
+
+def _keep_clearest(entries: list, score: float, plate, extra, want: int) -> bool:
+    """Bank ``plate`` among the clearest crops seen for its slot; True if it improved.
+
+    Crops are *copied*: ``crop`` returns a view into the frame, and holding a view would
+    pin the whole 4K frame in memory long after the loop has moved on. ``extra`` rides
+    along with the name crop so the character label stays paired with the frame it came
+    from. With the gate off every crop scores 0.0, so this degrades to "keep the first
+    ``want``" — the pre-legibility behaviour, minus the OCR passes in between.
+    """
+    if len(entries) >= want and score <= entries[-1][0]:
+        return False
+    entries.append((score,
+                    plate.copy() if plate is not None and plate.size else plate,
+                    extra.copy() if extra is not None and extra.size else extra))
+    entries.sort(key=lambda e: e[0], reverse=True)
+    del entries[want:]
+    return True
+
+
+def _legibility_verdict(trace: list[float], floor: float) -> tuple[int, str] | None:
+    """(darkest frame, verdict) for a legibility trace; None when it never dipped.
+
+    "Recovered by frame N" means the first frame from which the trace stays at or above
+    the floor for the rest of the sample — i.e. how many frames the sampler has to skip.
+    It used to report the *brightest* frame, which can sit before the dip: live at
+    16:14:19 that printed "darkest at frame 3, recovered by frame 2", a recovery two
+    frames before the thing it recovered from. "Clean from frame 1" was the same mistake
+    in the other direction — it only tested frame #1, so `17 8 7 8 17` was called clean
+    with three frames under the floor. A clean opening frame is still worth saying,
+    because it dates the flash to *after* the trigger, so it rides along as a suffix.
+    """
+    if not trace or min(trace) >= floor:
+        return None
+    darkest = trace.index(min(trace)) + 1
+    settled = next((i + 1 for i in range(len(trace))
+                    if all(v >= floor for v in trace[i:])), None)
+    verdict = f"recovered by frame {settled}" if settled else "never recovered"
+    if trace[0] >= floor:
+        verdict += " (frame 1 clean, dip arrived later)"
+    return darkest, verdict
+
+
+def _legibility_note(kept: dict | None, label: str) -> str:
+    """' [name 31 rating 44]' for a dump's reads.txt — blank when nothing was measured."""
+    banked = (kept or {}).get(label) or {}
+    parts = [f"{field} {entries[0][0]:.0f}"
+             for field in ("name", "rating") if (entries := banked.get(field))]
+    return f"  [legibility {' '.join(parts)}]" if parts else ""
 
 
 # =============================================================================
@@ -184,30 +241,137 @@ class CaptureWorker(QObject):
         finally:
             cap.close()
 
+    # Sampling stops once the plates stop getting clearer, because every extra frame is
+    # latency the player pays. Patience is scaled to how dark the frame is, because the two
+    # cases want opposite things. A region merely *scoring* low is not damaged at all — the
+    # score is a mean over the crop, so a short name in a wide box measures low simply by
+    # covering less of it ("flux" 7.2 and "Caea" 9.0 both read perfectly). Waiting on that
+    # buys nothing. A frame caught in the VS-onset flash is worth waiting on, and briefly:
+    # measured 2026-08-03 across 30 traces, frames #1-#4 are all about equally dark (means
+    # 8.9-9.5) and legibility only climbs at #5 (13.3) and #6 (15.6). Both patience values
+    # clear that comfortably, so the flash is waited out either way; the split still earns
+    # its keep because a merely *short* name never improves at all, and spending the deep
+    # budget on one costs 3s of the player's time for a frame that was never coming.
+    _STALL_FRAMES = 12          # ~1.5s: probably just a short name, nothing to wait for
+    _STALL_FRAMES_DEEP = 25     # ~3.0s: caught in the flash, give it time to pass
+
     def _on_screen(self, cap, first_frame, regions: Regions, matcher, engine) -> None:
-        """Loading screen detected: OCR both sides across several frames, pick the opponent."""
+        """Loading screen detected: OCR both sides, pick the opponent.
+
+        Frames are *sampled before they are read*. The name region is opaque — white text
+        with a dark outline drawn straight onto the character render — and reads fine over
+        the brightest art in the game (the whitest plate on file reads at conf 1.00). What
+        destroys a read is a bright effect lasting a few milliseconds at the start of the
+        VS moment, which lands exactly when the anchor fires and capture begins. It is a
+        timing collision, not a property of the plate, the costume or the stage: live
+        2026-08-03 across 30 traces, 29 recover to >=1.5x their darkest frame and not one
+        ended below the floor. The dip is not pinned to the opening frame either — in 9 of
+        the 30 frame #1 was already clean and the flash arrived after it.
+
+        Catching that flash produces a confidently *wrong* read, not a weak one. Live
+        2026-08-02: a name missing its entire leading word came back at conf 1.00 and the
+        app resolved nobody; on a later detection the rating came back empty and the
+        resolver lost its only tiebreaker. Neither confidence nor the trigger can see it —
+        the trigger matches a corner of the screen nowhere near the name — so the only
+        defence is to look at the pixels and wait the flash out.
+
+        Measuring a crop is orders of magnitude cheaper than recognising one, so the loop
+        grabs frames, scores every plate, and keeps the clearest crops it has seen; the OCR
+        budget is then spent on those. A clean screen settles in the first frames and costs
+        a tenth of a second — measured, scoring all four regions is 0.8ms against ~1.2s for
+        one recognise pass. Note the floor is an early-exit signal, never a rejection: a
+        region that never reaches it is still read, because an unreadable name beats no
+        name — the resolver and the poller both cope with a bad read, while a detection
+        that produced nothing at all is a lost match. It has to work that way regardless,
+        because the score cannot tell damage from brevity: it is a mean over the crop, so a
+        short name in the wide box scores low while reading perfectly.
+        """
         self.status.emit("loading screen — reading opponent…")
-        aggs = {label: OcrAggregator() for label, _ in regions.sides}
+        started = time.monotonic()
+        want = max(1, self.settings.capture_frames_per_detection)
+        floor = self.settings.ocr_legibility_floor
+        deadline = started + self.settings.capture_read_budget_s
+        # label -> field -> [(score, crop, character_crop)], clearest first, at most `want`
+        kept: dict[str, dict[str, list]] = {
+            label: {"name": [], "rating": []} for label, _ in regions.sides}
         frame = first_frame
-        for _ in range(self.settings.capture_frames_per_detection):
+        frames = stalled = 0
+        trace: list[float] = []
+        while True:
+            frames += 1
+            improved = False
+            worst = float("inf")
             for label, side in regions.sides:
+                name_crop, rating_crop = crop(frame, side.name), crop(frame, side.rating)
+                char_crop = crop(frame, side.character) if side.character else None
+                name_score = legibility(name_crop) if floor > 0 else 0.0
+                rating_score = legibility(rating_crop) if floor > 0 else 0.0
+                worst = min(worst, name_score, rating_score)
+                if _keep_clearest(kept[label]["name"], name_score,
+                                  name_crop, char_crop, want):
+                    improved = True
+                if _keep_clearest(kept[label]["rating"], rating_score,
+                                  rating_crop, None, want):
+                    improved = True
+            trace.append(worst)
+            stalled = 0 if improved else stalled + 1
+            patience = (self._STALL_FRAMES_DEEP if floor > 0 and worst < floor / 2
+                        else self._STALL_FRAMES)
+            if self._plates_settled(kept, want, floor):
+                break
+            if stalled >= patience or time.monotonic() >= deadline:
+                break
+            time.sleep(0.12)
+            nxt = cap.grab()
+            if nxt is None or not matcher.matches(nxt):
+                break  # screen gone — nothing left to wait for
+            frame = nxt
+
+        sampled_s = time.monotonic() - started
+        aggs = {label: OcrAggregator() for label, _ in regions.sides}
+        for label, _side in regions.sides:
+            names, ratings = kept[label]["name"], kept[label]["rating"]
+            for i in range(max(len(names), len(ratings), 1)):
+                n = names[i] if i < len(names) else (0.0, None, None)
+                r = ratings[i] if i < len(ratings) else (0.0, None, None)
                 aggs[label].add(recognize_regions(
-                    name_crop=crop(frame, side.name),
-                    rating_crop=crop(frame, side.rating),
-                    character_crop=crop(frame, side.character) if side.character else None,
+                    name_crop=n[1], rating_crop=r[1], character_crop=n[2],
                     engine=engine,
                     upscale=self.settings.ocr_upscale,
                     rating_kind_hint=regions.rating_kind_hint,
                 ))
-            time.sleep(0.12)
-            nxt = cap.grab()
-            if nxt is None or not matcher.matches(nxt):
-                break
-            frame = nxt
+        if floor > 0:
+            # Sampling and recognising are reported separately because they differ by two
+            # orders of magnitude and lumping them hid that: one merged number read as if
+            # the frame sampler cost seconds. Measured 2026-08-03 — sampling a frame is
+            # 123ms (120 of which is the sleep), scoring all four plates 0.8ms, the anchor
+            # match 2.2ms; one recognise pass is ~1.2s. OCR is ~90% of time-to-card.
+            total_s = time.monotonic() - started
+            log.info("plates: %s — %d frame(s) in %.1fs sampling + %.1fs OCR (floor %.0f)",
+                     ", ".join(f"{label} {field} {e[0][0]:.0f}" if (e := kept[label][field])
+                               else f"{label} {field} -"
+                               for label, _ in regions.sides for field in ("name", "rating")),
+                     frames, sampled_s, total_s - sampled_s, floor)
+            # A dip here is the VS-onset flash, not a washed-out plate: the name region is
+            # opaque (white text, dark outline, drawn on the character render) and reads
+            # fine over the brightest art in the game. What kills a read is a bright effect
+            # at the start of the VS moment, which lands about when the anchor fires. Live
+            # 2026-08-03, 30 traces — superseding an earlier 18-trace read of the same day
+            # that had the flash confined to frames #1-#2 and gone by #3. It is not: the
+            # per-frame means are #1 9.3, #2 8.9, #3 9.4, #4 9.5, #5 13.3, #6 15.6, so it
+            # spans the first four frames (~0.4s) and clears around #5. The darkest frame
+            # is #3 in 10 of the 30, and in 9 of them frame #1 was clean and the dip only
+            # arrived after it. So this line reports *when* the frames were dark, which is
+            # what the sampler steers by. The trace prints at one decimal because the
+            # indices are computed on the raw scores: rounding to integers used to show
+            # "7 7 7 8 -> darkest at frame 3" and leave no way to tell why.
+            if (v := _legibility_verdict(trace, floor)) is not None:
+                log.info("plate legibility per frame: %s -> darkest at frame %d, %s",
+                         " ".join(f"{s:.1f}" for s in trace), v[0], v[1])
 
         reads = {label: agg.best() for label, agg in aggs.items()}
         if self.settings.debug_save_detections:
-            self._dump_detection(frame, regions, reads)
+            self._dump_detection(frame, regions, reads, kept)
         picked = pick_opponent(
             reads,
             your_name=self.settings.your_fighter_name,
@@ -222,25 +386,60 @@ class CaptureWorker(QObject):
                  {k: (v.name, v.rating) for k, v in reads.items()})
         self.opponentDetected.emit(best)
 
-    _DEBUG_KEEP = 12  # detection dumps retained under data/debug
+    @staticmethod
+    def _plates_settled(kept: dict, want: int, floor: float) -> bool:
+        """Enough clear crops banked for every plate to stop sampling."""
+        for fields in kept.values():
+            for entries in fields.values():
+                if len(entries) < want:
+                    return False
+                if floor > 0 and entries[-1][0] < floor:
+                    return False
+        return True
 
-    def _dump_detection(self, frame, regions: Regions, reads: dict) -> None:
+    # Detection dumps retained under data/debug. Raised from 12 on 2026-08-02: at ~5 minutes
+    # a match, 12 covers barely an hour, and the rotation ate the BadGiefPlayer4 dump while
+    # that very failure was still being investigated. A dump is ~2.6MB, so this is ~100MB —
+    # cheap next to losing the only copy of a live edge case.
+    _DEBUG_KEEP = 40
+
+    def _dump_detection(self, frame, regions: Regions, reads: dict,
+                        kept: dict | None = None) -> None:
         """Save the frame + crops + reads for offline diagnosis of OCR edge cases.
 
         A confidently-wrong read is invisible in the moment (the resolver just comes
-        up empty); the dump turns the next report into a reproducible case. Newest
-        ``_DEBUG_KEEP`` detections are kept, best-effort, never fatal."""
+        up empty); the dump turns the next report into a reproducible case. The crops
+        saved are the ones actually *read* — which after the legibility pass need not come
+        from the frame saved alongside them — so a bad read stays reproducible from the
+        exact pixels that produced it. Newest ``_DEBUG_KEEP`` detections are kept,
+        best-effort, never fatal."""
         try:
             root = self.settings.data_dir / "debug"
             d = root / time.strftime("%Y%m%d-%H%M%S")
             d.mkdir(parents=True, exist_ok=True)
             imwrite_unicode(d / "frame.jpg", frame)
             for label, side in regions.sides:
-                imwrite_unicode(d / f"{label}-name.png", crop(frame, side.name))
-                imwrite_unicode(d / f"{label}-rating.png", crop(frame, side.rating))
+                banked = (kept or {}).get(label) or {}
+                for field, box in (("name", side.name), ("rating", side.rating)):
+                    entries = banked.get(field) or []
+                    if not entries:
+                        imwrite_unicode(d / f"{label}-{field}.png", crop(frame, box))
+                        continue
+                    # EVERY crop that was read, not just the clearest. The aggregator picks
+                    # the highest-confidence read across all `capture_frames_per_detection`
+                    # of them, so the winning text can come from any one — saving only the
+                    # first made the 2026-08-03 'EGO_D  3ATH' corruption unreproducible:
+                    # replaying the dump returned the correct name, because the crop that
+                    # actually produced the bad read had never been written to disk.
+                    # `-1` keeps the clearest at the plain name the replay tool expects.
+                    for i, entry in enumerate(entries):
+                        imwrite_unicode(
+                            d / (f"{label}-{field}.png" if i == 0
+                                 else f"{label}-{field}-{i + 1}.png"), entry[1])
             lines = [
                 f"{k}: name={v.name!r} conf={v.name_confidence:.2f} "
                 f"rating={v.rating_kind or ''}{v.rating}"
+                f"{_legibility_note(kept, k)}"
                 if v else f"{k}: <no read>"
                 for k, v in reads.items()
             ]

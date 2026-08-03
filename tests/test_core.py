@@ -1727,6 +1727,60 @@ def test_next_data_read_waits_for_attached_not_visible():
     assert seen and all(kw.get("state") == "attached" for kw in seen)
 
 
+def test_legibility_and_the_clearest_crop_bank():
+    """The plates are translucent panels over the character render, so a bright costume
+    behind one erases the text while the frame looks fine — and a washed plate returns a
+    *confident* wrong read (the name missing its whole first word came back at conf 1.00),
+    which is why confidence cannot be the filter and the pixels have to be."""
+    import numpy as np
+
+    from sf6_scout.app import _keep_clearest
+    from sf6_scout.ocr import legibility
+
+    clean = np.zeros((40, 200, 3), np.uint8)
+    clean[10:30, 20:180] = 255                      # hard strokes
+    washed = np.full((40, 200, 3), 250, np.uint8)
+    washed[10:30, 20:180] = 245                     # same shape, five levels of contrast
+    assert legibility(clean) > 5 * legibility(washed)
+    assert legibility(None) == 0.0
+    assert legibility(np.empty((0, 0, 3), np.uint8)) == 0.0
+
+    entries: list = []
+    assert _keep_clearest(entries, legibility(washed), washed, None, 2) is True
+    assert _keep_clearest(entries, legibility(clean), clean, None, 2) is True
+    assert [e[0] for e in entries] == sorted((e[0] for e in entries), reverse=True)
+    assert _keep_clearest(entries, legibility(washed), washed, None, 2) is False  # none better
+    assert len(entries) == 2
+
+    # Crops must be copied: `crop` hands back a view, and the frame behind it is reused.
+    frame = np.zeros((40, 200, 3), np.uint8)
+    banked: list = []
+    _keep_clearest(banked, 1.0, frame[0:20, 0:100], None, 1)
+    frame[:] = 255
+    assert banked[0][1].max() == 0
+
+
+def test_legibility_verdict_dates_the_recovery_not_the_peak():
+    """"Recovered by frame N" has to mean "clear from here on", because N is what the
+    sampler steers by. Reporting the brightest frame instead let the recovery land
+    *before* the dip it recovered from — these are real traces from the 2026-08-03
+    afternoon session, floor 12, and the old code called the first one "recovered by
+    frame 2" and the second "clean from frame 1" with three frames under the floor."""
+    from sf6_scout.app import _legibility_verdict
+
+    assert _legibility_verdict([8, 21, 8, 11, 13], 12) == (
+        1, "recovered by frame 5")
+    assert _legibility_verdict([17, 8, 7, 8, 17], 12) == (
+        3, "recovered by frame 5 (frame 1 clean, dip arrived later)")
+    # A late relapse pushes the answer out; the peak at #2 is irrelevant to it.
+    assert _legibility_verdict([10, 7, 4, 10, 7, 14], 12) == (3, "recovered by frame 6")
+    # Never coming back is its own verdict, not "recovered by" the least-bad frame.
+    assert _legibility_verdict([9, 11, 4, 8], 12) == (3, "never recovered")
+    # No dip at all is not this line's business, and an empty trace must not IndexError.
+    assert _legibility_verdict([16, 13, 12], 12) is None
+    assert _legibility_verdict([], 12) is None
+
+
 def test_read_rating_does_not_binarize_the_plate():
     """Otsu needs a bimodal crop and the rating plate is a translucent panel over the
     character render, which often is not. Scored on the 24 rating crops of the 2026-08-02
