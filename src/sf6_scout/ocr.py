@@ -327,14 +327,17 @@ def preprocess(crop: np.ndarray, *, upscale: float = 2.5, binarize: bool = False
 def legibility(crop: np.ndarray | None) -> float:
     """How much glyph *edge* a plate crop still carries — its stroke energy.
 
-    The loading screen draws the name and rating plates as translucent panels over the
-    character render, so a bright costume or an intro effect behind a plate can wash the
-    text away entirely while the frame as a whole looks perfectly fine. Measured live
-    2026-08-02: a destroyed plate scores 3-9 where a readable one scores 28-51, a clean
-    5-10x separation. Nothing else in the pipeline can see this — recogniser confidence
-    is blind to it (the washed-out ``Conscript``, missing its whole first word, came back
-    at conf 1.00) and so is the trigger, which matches a corner of the screen nowhere near
-    the plates. One blur and a mean, cheap enough to run on every crop of every frame.
+    The name region is opaque — white text with a dark outline drawn straight onto the
+    character render — and reads fine over the brightest art in the game, so a bright
+    costume behind it is not what breaks a read. What empties a crop is a bright effect
+    lasting a few hundred milliseconds at the start of the VS moment, which lands exactly
+    when the anchor fires: a capture-timing collision, not a property of the plate, the
+    costume or the stage. Measured live 2026-08-02: a caught crop scores 3-9 where a clean
+    one scores 28-51, a 5-10x separation. Nothing else in the pipeline can see this —
+    recogniser confidence is blind to it (the wrecked ``Conscript``, missing its whole
+    first word, came back at conf 1.00) and so is the trigger, which matches a corner of
+    the screen nowhere near the plates. One blur and a mean, cheap enough to run on every
+    crop of every frame.
     """
     import cv2  # lazy
 

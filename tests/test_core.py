@@ -1795,10 +1795,11 @@ def test_known_short_id_answers_from_this_sessions_own_history():
 
 
 def test_legibility_and_the_clearest_crop_bank():
-    """The plates are translucent panels over the character render, so a bright costume
-    behind one erases the text while the frame looks fine — and a washed plate returns a
-    *confident* wrong read (the name missing its whole first word came back at conf 1.00),
-    which is why confidence cannot be the filter and the pixels have to be."""
+    """The name region is opaque and reads over the brightest art in the game; what empties
+    a crop is the bright flash at the start of the VS moment, landing exactly when the
+    trigger fires. It returns a *confident* wrong read (the name missing its whole first
+    word came back at conf 1.00), which is why confidence cannot be the filter and the
+    pixels have to be."""
     import numpy as np
 
     from sf6_scout.app import _keep_clearest
