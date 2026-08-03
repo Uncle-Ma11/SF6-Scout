@@ -542,7 +542,20 @@ def parse_rating(
 def read_rating(
     crop: np.ndarray, engine: OcrEngine, *, upscale: float = 3.0, kind_hint: str | None = None
 ) -> tuple[int | None, str | None, float]:
-    img = preprocess(crop, upscale=upscale, binarize=True)
+    """OCR a rating region. Deliberately NOT binarized.
+
+    Otsu is a single global threshold, so it needs the crop to be bimodal — and the rating
+    plate is a translucent panel over the character render, which it often is not. When the
+    background is bright the threshold lands inside the *background gradient* instead of
+    between text and plate, and the median blur then finishes off whatever thin strokes
+    survived: the crop comes back as noise and the rating as ``None``. Scored across the 24
+    rating crops of the 2026-08-02 session, binarizing was never better and twice worse —
+    identical on 22, and on the other two it returned None where the plain path read the
+    correct value (one of them was that session's third failed detection). The rating gate
+    downstream is a 4-digit check, and multi-frame voting absorbs a digit slip, so the
+    risk this step was insuring against is already covered twice over.
+    """
+    img = preprocess(crop, upscale=upscale, binarize=False)
     reads = engine.recognize(img)
     return parse_rating(reads, kind_hint=kind_hint)
 

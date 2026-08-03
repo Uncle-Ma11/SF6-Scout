@@ -1592,3 +1592,28 @@ def test_ratelimit_backoff_and_breaker():
         rl.check()
     rl.reset()
     assert not rl.is_open
+
+
+# ==========================================================================================
+# 2026-08-02 live session: three failed detections in one sitting, five fixes.
+# BadGiefPlayer4 -> a stranger's stats; FallenConscript -> no card; FishBird -> unresolved.
+# ==========================================================================================
+def test_read_rating_does_not_binarize_the_plate():
+    """Otsu needs a bimodal crop and the rating plate is a translucent panel over the
+    character render, which often is not. Scored on the 24 rating crops of the 2026-08-02
+    session, binarizing was never better and twice worse — it returned None where the plain
+    path read the value, and one of those two was that session's third failed detection."""
+    import inspect
+
+    src = inspect.getsource(ocr.read_rating)
+    assert "binarize=False" in src, "read_rating must not binarize"
+    # A low-contrast plate: white-ish text on a near-white panel. Otsu splits the background
+    # gradient instead of the strokes and the median blur removes what is left.
+    import numpy as np
+
+    plate = np.full((58, 260, 3), 246, np.uint8)
+    plate[20:40, 10:60] = 232
+    plate[20:40, 70:120] = 232
+    assert ocr.preprocess(plate, upscale=2.0, binarize=True).std() > 0     # sanity
+    keeps = ocr.preprocess(plate, upscale=2.0, binarize=False)
+    assert keeps.min() < keeps.max(), "the plain path must preserve the strokes"
