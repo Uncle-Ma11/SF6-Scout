@@ -13,7 +13,7 @@
 
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_all, collect_submodules, copy_metadata
+from PyInstaller.utils.hooks import collect_all, copy_metadata
 
 SPEC_DIR = Path(SPECPATH).resolve()
 PROJECT = SPEC_DIR.parent
@@ -86,9 +86,22 @@ for _name in sorted(_declared):
 # have to land inside the package directory, not at the bundle root.
 datas += [(str(SRC / "sf6_scout" / "presets"), "sf6_scout/presets")]
 
-# sf6_scout's own modules are reached through the dispatch table in cli.py and through Qt
-# signal wiring, both of which are opaque to static analysis.
-hiddenimports += collect_submodules("sf6_scout")
+# sf6_scout's own modules are NOT listed here, deliberately.  Static analysis finds all of
+# them on its own: every import in this package is a literal statement — at module level or
+# lazily inside a function, both of which PyInstaller follows — and there is no
+# importlib.import_module, no __import__, no string-keyed module lookup anywhere in src/.
+# cli.py's dispatch table holds direct function references, not names.
+#
+# This used to carry `collect_submodules("sf6_scout")` as insurance.  It was doing nothing:
+# that helper walks the package through the build process's own import system, and
+# sf6_scout is not installed in the build environment — pathex steers PyInstaller's graph
+# search, not that call — so it silently returned [].  Worth keeping it gone rather than
+# fixing it, for a reason that only showed up once it was investigated: had it worked, it
+# would have force-included build_id.py, a module nothing imported, and hidden the fact
+# that it was dead.  Leaving reachability to the analysis makes each build a free check on
+# it.  If a dynamic import is ever introduced here, name the module explicitly below —
+# and expect SF6Scout-selftest.exe to be what actually catches the omission, since it
+# tests whether things load rather than guessing what might be needed.
 hiddenimports += ["dxcam", "mss"]
 
 
