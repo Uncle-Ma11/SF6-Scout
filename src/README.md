@@ -11,7 +11,7 @@ and it is worth reading before changing anything in `capture.py` or `ocr.py`.
 
 ```powershell
 git clone <this repo>
-cd StreetFessor6
+cd SF6Scout
 python -m venv .venv; .\.venv\Scripts\Activate.ps1
 pip install -e ".[paddle,dev]"
 playwright install chromium

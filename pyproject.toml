@@ -9,7 +9,7 @@ description = "SF6 Live Opponent Scout — read the opponent off the VS screen a
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
-authors = [{ name = "StreetFessor6" }]
+authors = [{ name = "SF6Scout" }]
 
 # Core runtime deps. Kept deliberately lean; the genuinely heavy / platform-specific
 # pieces (OCR engines, stealth) live in optional extras below so that, e.g., `auth`
