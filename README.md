@@ -48,49 +48,46 @@ all available, and you can show all of them or just the two you care about.
 | **Master rank** | The scout reads Master Rating. Below Master the game shows League Points instead, which it deliberately won't read — see [Limitations](#limitations-please-read). |
 | **A Capcom ID** | Your normal account. The app reads Buckler's while signed in as you. |
 | **A 16:9 monitor** | 1920×1080, 2560×1440, 3840×2160 and 1280×720 all work with no setup. Ultrawide and 16:10 need one extra calibration step. |
-| **Python 3.11 or newer** | [python.org/downloads](https://www.python.org/downloads/) — tick **"Add Python to PATH"** in the installer. |
+| **About 3 GB of disk** | The download includes everything it needs — no Python, no separate installs. |
 
 ---
 
-## Install
+## Download and run
 
-**1. Download the app.** On the GitHub page, click **Code → Download ZIP**, then unzip it
-somewhere permanent like `C:\Tools\sf6-scout`. If you use git:
+**1. Get the app.** Download `SF6Scout-windows.zip` from the
+[Releases page](../../releases).
 
-```powershell
-git clone https://github.com/<owner>/StreetFessor6.git
-cd StreetFessor6
-```
+It's a large file. It contains a complete copy of the text-recognition engine, its language
+models, and a browser — the things the app needs to read your screen and look players up.
+Nothing else has to be installed.
 
-**2. Open PowerShell in that folder.** Shift + right-click the folder → *Open PowerShell
-window here*.
+**2. Unzip it somewhere you own** — your Desktop, `C:\Games\SF6Scout`, anywhere like that.
 
-**3. Run these four commands, one at a time.**
+> **Not into `C:\Program Files`.** The app keeps its language models in its own folder and
+> needs to be able to write there. Program Files is protected by Windows and it won't be
+> able to.
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -e ".[paddle]"
-playwright install chromium
-```
+**3. Run `SF6Scout.exe`.**
 
-The third command downloads the text-recognition engine and the fourth downloads a browser
-the app uses to read Buckler's. Together they're a few hundred MB and take a few minutes.
-This is a one-time cost.
+**4. Windows will warn you.** It says *"Windows protected your PC"*, because this app isn't
+code-signed — that's a certificate that costs money, and this is a small experimental
+release. Click **More info**, then **Run anyway**.
 
-> **If `Activate.ps1` is blocked**, Windows is refusing to run scripts. Run
-> `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, answer **Y**, then try again.
+If your antivirus quarantines it instead, you'll need to allow it explicitly. Nothing here
+is hidden: the app captures your screen, opens a browser, and reads Buckler's. That's an
+unusual enough combination that security software takes an interest, and you're right to
+be careful about what you allow. The source is all in this repository.
 
-**4. Create your settings file.**
+That's the whole installation. There's no setup wizard and nothing is written outside the
+folder you unzipped, apart from your settings and match history — those live in
+`%LOCALAPPDATA%\sf6-scout`.
 
-```powershell
-Copy-Item .env.example .env
-```
+### If it doesn't start
 
-You don't need to edit it. The app fills in what it needs the first time you sign in.
-
-**Every time you use the app from now on**, open PowerShell in the folder and run
-`.\.venv\Scripts\Activate.ps1` first. That's it — installation is done.
+Run **`SF6Scout-selftest.exe`**, in the same folder. It checks the four things a download
+can get wrong — the reading areas, the bundled browser, the anti-blocking assets and the
+text-recognition engine — and prints a result for each. It takes about twenty seconds. If
+something says FAIL, that output is the useful thing to report.
 
 ---
 
@@ -203,7 +200,8 @@ work out which side of the VS screen is *you*, so a stale name genuinely matters
 
 **The card never appears.**
 Check Screen Mode is **Borderless Window**, the game is on your main monitor, and you pressed
-START. If all three are right, play one match and look at `data/logs/sf6-scout.log` — a line
+START. If all three are right, play one match and look at
+`%LOCALAPPDATA%\sf6-scout\data\logs\sf6-scout.log` — a line
 saying `scouting … watching for the loading screen` means the app is running correctly and
 just isn't recognising the screen.
 
@@ -230,16 +228,16 @@ removes calibration, giving you a clean slate.
 
 ## Your data
 
-Everything stays on your computer. The app keeps a small database under `data/` holding the
-opponents from your current session, and **it clears that every time you start a new run** —
-this is deliberate, so nothing accumulates.
+Everything stays on your computer, in `%LOCALAPPDATA%\sf6-scout`. The app keeps a small
+database there holding the opponents from your current session, and **it clears that every
+time you start a new run** — this is deliberate, so nothing accumulates.
 
 Nothing is uploaded anywhere. There is no account, no telemetry, no server. The only network
 traffic is your own signed-in browser session reading Buckler's Boot Camp, at roughly two
 requests per opponent — far less than browsing the site yourself.
 
-Your Capcom ID password is stored only if you tick *Remember this account*, and only in your
-local `.env` file. Never commit that file or share it.
+Your Capcom ID password is stored only if you tick *Remember this account*, and only in
+`%LOCALAPPDATA%\sf6-scout\.env` on your own machine. Don't share that file.
 
 ---
 
@@ -256,18 +254,25 @@ Use your own account, don't run it at volume, and don't redistribute what it col
 
 ---
 
-## Commands
+## Extra commands
+
+Double-clicking `SF6Scout.exe` starts scouting, which is all most people need. The same
+executable takes a command if you want one — open PowerShell in the app folder and run:
 
 | Command | What it does |
 |---|---|
-| `sf6-scout run` | Start the app — sign-in, control window and overlay |
-| `sf6-scout calibrate` | Set the reading areas by hand (non-16:9 screens) |
-| `sf6-scout gui` | Open the interface with no game and no sign-in, to adjust the overlay |
-| `sf6-scout auth` | Sign in from the terminal |
-| `sf6-scout ocr-test <image>` | Test the reader against a saved screenshot |
-| `sf6-scout purge [--all]` | Clear the local cache; `--all` also signs out |
+| `.\SF6Scout.exe` | Start the app — sign-in, control window and overlay |
+| `.\SF6Scout.exe calibrate` | Set the reading areas by hand (ultrawide and 16:10 screens) |
+| `.\SF6Scout.exe gui` | Open the interface with no game and no sign-in, to adjust the overlay |
+| `.\SF6Scout-selftest.exe` | Check the install and print a report |
+| `.\SF6Scout-selftest.exe purge` | Clear the local cache; add `--all` to also sign out |
+| `.\SF6Scout-selftest.exe ocr-test <image>` | Test the reader against a saved screenshot |
 
-Settings live in `.env`. Every option is documented in `.env.example`.
+Use `SF6Scout-selftest.exe` for anything that prints — the main app is a windowed program
+with nowhere to print to, so text output would be invisible.
+
+Settings live in `%LOCALAPPDATA%\sf6-scout\.env`. Every option is documented in
+[`.env.example`](.env.example) in this repository.
 
 ---
 
@@ -277,8 +282,18 @@ Engineering notes, the live-verified findings behind each design decision, the m
 the test instructions are in [`docs/internals.md`](docs/internals.md).
 
 ```powershell
-pip install -e ".[dev]"
+git clone https://github.com/<owner>/StreetFessor6.git
+cd StreetFessor6
+python -m venv .venv; .\.venv\Scripts\Activate.ps1
+pip install -e ".[paddle,dev]"
+playwright install chromium
 $env:PYTHONPATH = "src"; python -m pytest tests/ -q
+sf6-scout run
 ```
+
+From a checkout the app keeps its `.env`, `data/` and `calibration/` in the working
+directory, exactly as it always has; only a packaged build uses `%LOCALAPPDATA%`.
+
+Building the distributable: [`packaging/build.py`](packaging/build.py).
 
 Licensed under the [MIT License](LICENSE).
