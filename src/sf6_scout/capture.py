@@ -218,6 +218,12 @@ class AnchorSpec:
     that matches means the VS screen is up, so shipping several costs a little CPU and
     buys every locale.
 
+    ``require_both_sides`` demands a hit in *each* half of ``roi`` rather than anywhere in
+    it. The VS banner is symmetric — one points counter per player, near either screen
+    edge — so a real loading screen scores in both halves and a lone label somewhere in
+    the band does not. See :meth:`AnchorMatcher.side_scores` for why that is the only
+    thing that separates a VS screen from the training room.
+
     ``source_height`` is the height of the frame the templates were cut from, which lets
     the matcher rescale them for a capture of any resolution instead of needing one set
     per screen size.
@@ -228,6 +234,7 @@ class AnchorSpec:
     threshold: float = 0.80
     templates: tuple[str, ...] = ()
     source_height: int | None = None
+    require_both_sides: bool = False
 
     @property
     def all_templates(self) -> tuple[str, ...]:
@@ -300,6 +307,8 @@ class Regions:
                 d["anchor"]["templates"] = list(self.anchor.templates)
             if self.anchor.source_height:
                 d["anchor"]["source_height"] = self.anchor.source_height
+            if self.anchor.require_both_sides:
+                d["anchor"]["require_both_sides"] = True
         return d
 
     @classmethod
@@ -311,7 +320,8 @@ class Regions:
             anchor = AnchorSpec(template=a["template"], roi=roi,
                                 threshold=a.get("threshold", 0.80),
                                 templates=tuple(a.get("templates") or ()),
-                                source_height=a.get("source_height"))
+                                source_height=a.get("source_height"),
+                                require_both_sides=bool(a.get("require_both_sides")))
         if "sides" in d:
             sides = d["sides"]
             left = SideRegions.from_dict(sides["left"])
@@ -383,6 +393,7 @@ def regions_from_reference(ref: dict, width: int, height: int) -> Regions:
             roi=scale(spec["roi"]) if spec.get("roi") else None,
             threshold=spec.get("threshold", 0.80),
             source_height=spec.get("source_height"),
+            require_both_sides=bool(spec.get("require_both_sides")),
         )
     return Regions(
         resolution=(width, height),
@@ -459,7 +470,8 @@ class AnchorMatcher:
     """
 
     def __init__(self, template_paths, roi: Box | None = None, threshold: float = 0.80,
-                 *, source_height: int | None = None, frame_height: int | None = None):
+                 *, source_height: int | None = None, frame_height: int | None = None,
+                 require_both_sides: bool = False):
         import cv2
 
         if isinstance(template_paths, (str, Path)):
@@ -488,6 +500,7 @@ class AnchorMatcher:
             raise ValueError("anchor templates scaled away to nothing")
         self._roi = roi
         self.threshold = threshold
+        self.require_both_sides = require_both_sides
 
     @classmethod
     def from_regions(cls, regions: Regions, calibration_dir: Path) -> "AnchorMatcher | None":
@@ -500,26 +513,79 @@ class AnchorMatcher:
             raise FileNotFoundError(
                 f"anchor template(s) not found: {', '.join(spec.all_templates)}")
         return cls(paths, roi=spec.roi, threshold=spec.threshold,
-                   source_height=spec.source_height, frame_height=regions.resolution[1])
+                   source_height=spec.source_height, frame_height=regions.resolution[1],
+                   require_both_sides=spec.require_both_sides)
 
-    def score(self, frame: np.ndarray) -> float:
+    def _band(self, frame: np.ndarray) -> np.ndarray | None:
+        """The grayscale search band at match scale; None when there is nothing to search."""
         import cv2
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
         if self._roi:
             gray = crop(gray, self._roi)
         if gray.size == 0:
-            return 0.0
+            return None
         if self._match_scale != 1.0:
             gray = cv2.resize(gray, None, fx=self._match_scale, fy=self._match_scale,
                               interpolation=cv2.INTER_AREA)
-        best = 0.0
+        return gray
+
+    def side_scores(self, frame: np.ndarray) -> tuple[float, float]:
+        """Best match in the left half of the band, and in the right half.
+
+        The VS banner is **symmetric**: each player's line carries its own points counter,
+        one near either screen edge. Nothing else on screen is arranged that way, and that
+        is the only property that survives contact with the training room.
+
+        A single label matched anywhere in the band does not distinguish the two, because
+        the template is a picture of CJK glyphs and the training UI is full of CJK text.
+        Live 2026-08-04, over the 24 detections the shipped build saved in one session (15
+        real VS screens, 9 training-room frames — pause menu and matchmaking-while-training),
+        the best-anywhere score was 0.732-0.899 on VS and 0.687-0.742 on training: the
+        ranges OVERLAP, so no threshold on that number can separate them and raising it
+        only starts losing real matches. The training pause menu is what closes the gap —
+        it draws a line of help text ("设置1P的生命槽恢复。…") straight through the band,
+        and the template finds a 0.73 match somewhere inside that glyph run.
+
+        Scored per half, the same corpus separates completely — weaker half 0.659-0.881 on
+        VS against 0.439-0.535 on training, a gap of 0.124 with nothing in it. The training
+        frames all score *high on the left and low on the right*, which is exactly the
+        signature of one accidental match rather than two real labels.
+        """
+        import cv2
+
+        gray = self._band(frame)
+        if gray is None:
+            return 0.0, 0.0
+        left = right = 0.0
         for tmpl in self._tmpls:
             if gray.shape[0] < tmpl.shape[0] or gray.shape[1] < tmpl.shape[1]:
                 continue
+            # One match pass over the whole band, then split the RESPONSE map — half the
+            # work of matching each half separately, and no seam a label could fall into.
             res = cv2.matchTemplate(gray, tmpl, cv2.TM_CCOEFF_NORMED)
-            best = max(best, float(cv2.minMaxLoc(res)[1]))  # max_val
-        return best
+            mid = res.shape[1] // 2
+            if mid:
+                left = max(left, float(res[:, :mid].max()))
+            right = max(right, float(res[:, mid:].max()))
+        return left, right
+
+    def score(self, frame: np.ndarray) -> float:
+        """Best match anywhere in the band — what one label on its own scores."""
+        return max(self.side_scores(frame))
 
     def matches(self, frame: np.ndarray) -> bool:
+        """Fire the trigger? The strict test, when the profile asks for it."""
+        if not self.require_both_sides:
+            return self.score(frame) >= self.threshold
+        return min(self.side_scores(frame)) >= self.threshold
+
+    def still_showing(self, frame: np.ndarray) -> bool:
+        """Is the screen that already fired still up? Deliberately the LOOSE test.
+
+        Strict on the way in, loose on the way out. Firing is a decision to spend ~20s of
+        OCR and a search query, so it has to be sure; deciding the screen has *gone* only
+        ends a sampling run early, and one occluded counter mid-animation is no reason to
+        stop collecting frames for a detection that has already been confirmed.
+        """
         return self.score(frame) >= self.threshold

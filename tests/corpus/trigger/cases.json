@@ -1,0 +1,105 @@
+{
+  "_note": "Ground truth for the loading-screen trigger, one anchor band per case. Bands are stored at their capture height (see source_height) because the matcher scales its templates by it; a resized band would not measure the live path. Add cases with tools/add_trigger_case.py.",
+  "cases": [
+    {
+      "file": "vs-20260804-111354.jpg",
+      "fires": true,
+      "screen": "Master ranked VS banner",
+      "capture_height": 2160,
+      "scores_when_added": [
+        0.804,
+        0.857
+      ]
+    },
+    {
+      "file": "vs-20260804-111600.jpg",
+      "fires": true,
+      "screen": "Master ranked VS banner",
+      "capture_height": 2160,
+      "scores_when_added": [
+        0.673,
+        0.819
+      ]
+    },
+    {
+      "file": "vs-20260804-112205.jpg",
+      "fires": true,
+      "screen": "Master ranked VS banner (weakest real match on file)",
+      "capture_height": 2160,
+      "scores_when_added": [
+        0.659,
+        0.826
+      ]
+    },
+    {
+      "file": "vs-20260804-121211.jpg",
+      "fires": true,
+      "screen": "Master ranked VS banner",
+      "capture_height": 2160,
+      "scores_when_added": [
+        0.736,
+        0.819
+      ]
+    },
+    {
+      "file": "vs-20260804-123240.jpg",
+      "fires": true,
+      "screen": "Master ranked VS banner (strongest on file)",
+      "capture_height": 2160,
+      "scores_when_added": [
+        0.881,
+        0.899
+      ]
+    },
+    {
+      "file": "not-vs-20260804-111156.jpg",
+      "fires": false,
+      "screen": "training room, closest a non-VS screen has come to firing",
+      "capture_height": 2160,
+      "scores_when_added": [
+        0.732,
+        0.535
+      ]
+    },
+    {
+      "file": "not-vs-20260804-122803.jpg",
+      "fires": false,
+      "screen": "training pause menu (参数设置), help text crosses the band",
+      "capture_height": 2160,
+      "scores_when_added": [
+        0.731,
+        0.479
+      ]
+    },
+    {
+      "file": "not-vs-20260804-122935.jpg",
+      "fires": false,
+      "screen": "training room queuing; 重新开始格斗 legend sits in the right name box",
+      "capture_height": 2160,
+      "scores_when_added": [
+        0.687,
+        0.439
+      ]
+    },
+    {
+      "file": "not-vs-20260804-123037.jpg",
+      "fires": false,
+      "screen": "training pause menu",
+      "capture_height": 2160,
+      "scores_when_added": [
+        0.707,
+        0.513
+      ]
+    },
+    {
+      "file": "not-vs-20260804-123720.jpg",
+      "fires": false,
+      "screen": "training room while queuing for ranked",
+      "capture_height": 2160,
+      "scores_when_added": [
+        0.742,
+        0.48
+      ]
+    }
+  ]
+}

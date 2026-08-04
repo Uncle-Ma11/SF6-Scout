@@ -229,7 +229,12 @@ class CaptureWorker(QObject):
                 if frame is None:
                     time.sleep(period)
                     continue
-                if matcher.matches(frame):
+                # Strict to fire, loose to stay: `matches` is a decision to spend ~20s of
+                # OCR, while `still_showing` only decides whether the screen we already
+                # committed to is still up.
+                on_screen = (matcher.still_showing(frame) if detected
+                             else matcher.matches(frame))
+                if on_screen:
                     if not detected:
                         detected = True
                         self._on_screen(cap, frame, regions, matcher, engine)
@@ -323,7 +328,7 @@ class CaptureWorker(QObject):
                 break
             time.sleep(0.12)
             nxt = cap.grab()
-            if nxt is None or not matcher.matches(nxt):
+            if nxt is None or not matcher.still_showing(nxt):
                 break  # screen gone — nothing left to wait for
             frame = nxt
 
@@ -378,7 +383,12 @@ class CaptureWorker(QObject):
             your_side=self.settings.your_side,
         )
         if picked is None:
-            self.status.emit("no readable side on the loading screen")
+            # Say so in the LOG, not just the status bar. A dropped detection is the one
+            # outcome with nothing downstream to leave a trace — no row, no card, no
+            # resolver line — so a silent drop is indistinguishable from the trigger never
+            # having fired, which is exactly the confusion the 2026-08-04 training-room
+            # false triggers caused while they were being diagnosed.
+            self._say(f"nothing readable on this screen — dropped (read: {reads})")
             return
         label, best = picked
         log.info("opponent = %s side: name=%r rating=%s%s conf=%.2f  (read: %s)",

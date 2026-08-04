@@ -708,6 +708,17 @@ def _name_similarity(a: str | None, b: str | None) -> float:
     return difflib.SequenceMatcher(None, a.lower().strip(), b.lower().strip()).ratio()
 
 
+def _readable(res: OcrResult | None) -> bool:
+    """Did this side yield anything at all? A name or a rating counts; nothing does not."""
+    return bool(res is not None and (res.name or res.rating is not None))
+
+
+# How similar a read has to be to your own Fighter name to be YOU rather than a stranger.
+# Your own name comes back damaged like any other ('上手くなりたい' read as '上手くなりたし'
+# and '上手 なりたい' on 2026-08-04, both ~0.86 similar), while a stranger's sits near 0.
+_SELF_SIMILARITY = 0.6
+
+
 def pick_opponent(
     sides: dict[str, OcrResult | None],
     *,
@@ -726,11 +737,28 @@ def pick_opponent(
     3. Else (auto, no name): prefer the only side with a usable name; default to 'right'.
 
     Returns ``(label, OcrResult)`` for the opponent, or ``None`` if nothing was read.
+
+    "Nothing was read" used to be unreachable, which is how a screen that yielded no text
+    at all still produced a detection. The caller passes ``OcrAggregator.best()``, and that
+    always returns an :class:`OcrResult` — an empty one when every frame came back blank —
+    so the ``res is not None`` test below was never false and this returned a nameless,
+    ratingless result as if it were an opponent. Live 2026-08-04 the app then recorded it
+    under the OCR signature ``(NULL, NULL)``, which is also the signature of a
+    poller-created row, and the next such detection served that unrelated player's stats
+    back out of the cache as a "re-encounter". Emptiness is now measured on the read, not
+    on the object.
     """
-    items = [(label, res) for label, res in sides.items() if res is not None]
+    items = [(label, res) for label, res in sides.items() if _readable(res)]
     if not items:
         return None
     if len(items) == 1:
+        # The one side we could read may be *yours* — your name reads while the opponent's
+        # is still animating in. Scouting yourself is worse than not scouting: it burns a
+        # search on a known answer and puts your own card on screen. The poller covers it.
+        if your_name and _name_similarity(items[0][1].name, your_name) >= _SELF_SIMILARITY:
+            return None
+        if your_side in ("left", "right") and items[0][0] == your_side:
+            return None
         return items[0]
 
     if your_name:

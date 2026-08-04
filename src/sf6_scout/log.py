@@ -51,6 +51,33 @@ def configure(level: str = "INFO", log_dir: Path | None = None) -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
     _CONFIGURED = True
+    _log_build_banner(log_dir)
+
+
+def _log_build_banner(log_dir: Path | None) -> None:
+    """First line of every log: which build wrote it, and where its files are.
+
+    The log file is the only artefact a remote user can send back, so it has to identify
+    itself. The 2026-08-04 training-room report arrived as a screenshot of lines that
+    named no version, no build type and no paths — and "packaged or from source?" changes
+    where the config, the calibration and the detection dumps even live (see
+    ``config.app_root``). Asking for that is a round trip; printing it is one line.
+
+    Deliberately at the bottom of :func:`configure`, so it lands in the file handler too
+    rather than only on a console nobody sees in a windowed build.
+    """
+    import platform
+
+    from . import __version__
+
+    log = logging.getLogger("build")
+    log.info("sf6-scout %s (%s) — python %s, %s", __version__,
+             "packaged build" if getattr(sys, "frozen", False) else "from source",
+             platform.python_version(), platform.platform(terse=True))
+    if log_dir is not None:
+        # Where to look for this file and, beside it, the detection dumps a bug report
+        # needs — neither is anywhere the user chose when the build is frozen.
+        log.info("writable state: %s", log_dir.parent)
 
 
 def get_logger(name: str) -> logging.Logger:

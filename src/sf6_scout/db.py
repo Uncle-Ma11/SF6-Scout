@@ -193,6 +193,17 @@ class Database:
             self._conn.commit()
 
     def get_cached(self, name: str | None, rating: int | None) -> dict[str, Any] | None:
+        """The row for an OCR signature, or None. An EMPTY signature matches nothing.
+
+        ``(NULL, NULL)`` is a signature two different things produce: a detection that read
+        nothing, and a poller-discovered row, which starts with a short_id and no name
+        until its fetch lands. Left to match, the empty read finds the poller's row and the
+        caller serves that player's stats as a "re-encounter" — live 2026-08-04, sitting in
+        the training room put a card on screen for an opponent from an hour earlier. Two
+        rows knowing nothing about their occupant are not the same opponent.
+        """
+        if name is None and rating is None:
+            return None
         with self._lock:
             cur = self._conn.execute(
                 "SELECT * FROM opponents WHERE session_id=? AND name IS ? AND rating IS ?",

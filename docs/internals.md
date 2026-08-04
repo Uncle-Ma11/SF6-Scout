@@ -117,15 +117,32 @@ throw) and centralised constants. Confirm each in a logged-in **headed** browser
   Platinum show only `NNNNN积分`, so a template of the rank label fires for Master **and
   nothing else**: the old hand-cut `M评分` anchor scored **0.49 on Platinum, i.e. no
   trigger at all**, meaning the scout only ever worked when the left player was Master.
-  One template per UI language (`积分`, `LP`) is matched any-of over the **full width**,
-  so either player's line can fire — you are always on screen, so your own rank's label
-  is always there whatever the opponent's rank. Each is tried at a ladder of sizes
-  (the sub-Master line is drawn larger) around the one implied by your capture
-  resolution, which is what makes one packaged set work on any screen. Measured over 25
-  VS frames (zh Master/High Master/Platinum/Diamond + en Master) and 2 non-VS frames
-  (mid-match, menu tip): **25/25 fire, 0/2 false, at 4K/1440p/1080p/720p**, margin +0.22
-  to +0.40, for 6–7% of a core at 8fps. Calibration remains for non-16:9, a
-  non-maximised window, or a UI language not yet packaged.
+  One template per UI language (`积分`, `LP`) is tried at a ladder of sizes (the
+  sub-Master line is drawn larger) around the one implied by your capture resolution,
+  which is what makes one packaged set work on any screen. The band spans the **full
+  width** because the counters sit at either screen edge. Calibration remains for
+  non-16:9, a non-maximised window, or a UI language not yet packaged.
+- **The trigger needs the label on BOTH sides, not just somewhere** (live 2026-08-04).
+  Matched any-of across the band, the packaged trigger fired **nine times in the training
+  room** in one session — the pause menu draws a line of help text through the band and
+  the template, a picture of CJK glyphs, finds a 0.73 match inside that glyph run. Each
+  false fire cost 3–20s of OCR, wrote a junk row, and once sent a clipped menu item
+  (`重新开始格`, from `重新开始格斗` sitting exactly in the right name box) to the live
+  search at conf 0.96. **No threshold could have fixed it**: over the 24 detections that
+  session saved (15 VS, 9 training) the best-anywhere score was 0.732–0.899 on VS against
+  0.687–0.742 on training — *overlapping*, so raising the bar only starts losing real
+  matches. What separates them is structure, not strength: the VS banner is **symmetric**,
+  one points counter per player, and one accidental match is not. Scored per half the same
+  corpus splits completely — weaker half **0.659–0.881 VS vs 0.439–0.535 training** — so
+  the trigger now requires each half to clear 0.60 (lower than the old single-side 0.66,
+  while the trigger as a whole is far stricter). Strict to fire, **loose to stay**: once a
+  screen is confirmed, `still_showing` keeps the any-of test, because ending a sampling
+  run early is not worth a mid-animation occlusion. Ten of those bands — both extremes of
+  each class, including the real match that came *closest to not firing* — are committed
+  under `tests/corpus/trigger` and asserted by `test_trigger_corpus`; add the next one
+  with `tools/add_trigger_case.py`. Until then the suite had only checked that the
+  templates load, rescale and are packaged, all of which stayed true while the trigger was
+  wrong.
 - **dxcam hands out one camera per output, not one per caller** (live 2026-07-31):
   `dxcam.create()` is a *singleton* — a second call logs "DXCamera instance already
   exists … returning existing instance" and hands back the first camera. So the scouting

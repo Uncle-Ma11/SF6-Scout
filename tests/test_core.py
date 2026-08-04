@@ -8,6 +8,7 @@ an OCR engine, so it runs anywhere pydantic+numpy are installed.
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 from pathlib import Path
@@ -19,6 +20,7 @@ from sf6_scout import fetcher, ocr, poller, resolver
 from sf6_scout.capture import (
     Regions,
     SideRegions,
+    imread_unicode,
     is_16_9,
     regions_from_reference,
     resolve_regions,
@@ -370,6 +372,40 @@ def test_pick_opponent_single_side_and_empty():
     assert pick_opponent({"left": None, "right": None}) is None
 
 
+def test_pick_opponent_drops_a_screen_that_read_nothing():
+    """An OcrResult that read nothing is not an opponent.
+
+    The caller passes ``OcrAggregator.best()``, which returns an empty OcrResult rather
+    than None when every frame came back blank — so the old ``res is not None`` test never
+    fired and a blank screen became a detection with name=None, rating=None. Live
+    2026-08-04 that row collided with the poller's own nameless row and the app served an
+    unrelated player's card back out of the cache.
+    """
+    assert pick_opponent({"left": OcrResult(), "right": OcrResult()}) is None
+    # A rating with no name is still a read — the resolver and the poller can both use it.
+    label, opp = pick_opponent({"left": OcrResult(), "right": OcrResult(rating=1600)})
+    assert label == "right" and opp.rating == 1600
+
+
+def test_pick_opponent_will_not_scout_you():
+    """If the only side that read is yours, there is nothing to scout.
+
+    Your name reads while the opponent's is still animating in. Returning your own side
+    spends a search on an answer already known and puts your own card on screen; the
+    poller covers the match either way.
+    """
+    assert pick_opponent({"left": _r("shinsangoku"), "right": OcrResult()},
+                         your_name="shinsangoku") is None
+    assert pick_opponent({"left": _r("上手くなりたし"), "right": OcrResult()},
+                         your_name="上手くなりたい") is None      # damaged read of your name
+    assert pick_opponent({"left": _r("me"), "right": OcrResult()},
+                         your_side="left") is None
+    # A stranger alone on screen IS scoutable — that is a real opponent read.
+    label, opp = pick_opponent({"left": _r("Daigo"), "right": OcrResult()},
+                               your_name="shinsangoku")
+    assert label == "left" and opp.name == "Daigo"
+
+
 # --------------------------------------------------------------------------- capture backend
 class _FakeDxCam:
     """Stands in for a DXCamera, including the released-and-cannot-be-reused rule."""
@@ -526,12 +562,103 @@ def test_reference_ships_a_universal_trigger_so_nobody_has_to_calibrate():
         assert len(names) >= 2
         for name in names:
             assert find_anchor_file(name, Path("no-such-dir")) is not None, name
-        # The search spans the FULL width: you are always on screen, so your own rank's
-        # label is always present on one side or the other whatever the opponent's rank.
+        # The search spans the FULL width because it has to see BOTH players' counters.
         x, _y, box_w, _h = regions.anchor.roi
         assert x == 0 and box_w == w
         m = AnchorMatcher.from_regions(regions, Path("no-such-dir"))
-        assert m is not None and m.threshold == pytest.approx(0.66)
+        assert m is not None and m.threshold == pytest.approx(0.60)
+        # ...and each side must clear that on its own. Matched any-of anywhere in the band,
+        # the training-room pause menu scores 0.73 — above what several real VS screens
+        # manage — so the shipped any-of trigger fired in training and no threshold could
+        # have saved it (2026-08-04; see test_trigger_corpus).
+        assert m.require_both_sides
+
+
+def test_trigger_corpus():
+    """The trigger must fire on real VS bands and stay quiet on real training-room bands.
+
+    The only test in this suite that looks at game pixels, and the one whose absence let
+    the 2026-08-04 build ship firing in the training room: everything else here checks
+    that the templates load, rescale and are packaged, all of which was true while the
+    trigger was wrong. Cases are anchor bands lifted from detections the app itself saved
+    (``tools/add_trigger_case.py``); a new false trigger or missed match belongs here
+    before its fix does.
+    """
+    from sf6_scout.capture import AnchorMatcher
+
+    corpus = Path(__file__).resolve().parent / "corpus" / "trigger"
+    manifest = json.loads((corpus / "cases.json").read_text(encoding="utf-8"))
+    presets = Path(__file__).resolve().parents[1] / "src" / "sf6_scout" / "presets"
+    ref = json.loads((presets / "reference.json").read_text(encoding="utf-8"))
+    spec = ref["anchor"]
+
+    failures = []
+    for case in manifest["cases"]:
+        band = imread_unicode(corpus / case["file"], 0)   # 0 = grayscale, as stored
+        assert band is not None, f"missing corpus band {case['file']}"
+        m = AnchorMatcher(
+            [presets / n for n in spec["templates"]],
+            roi=None,                       # the band IS the anchor roi, already cut
+            threshold=spec["threshold"],
+            source_height=spec["source_height"],
+            frame_height=case["capture_height"],
+            require_both_sides=bool(spec.get("require_both_sides")),
+        )
+        fired = m.matches(band)
+        if fired != case["fires"]:
+            lo, hi = m.side_scores(band)
+            failures.append(
+                f"{case['file']} ({case['screen']}): expected "
+                f"{'FIRE' if case['fires'] else 'quiet'}, got "
+                f"{'FIRE' if fired else 'quiet'} — sides {lo:.3f}/{hi:.3f}")
+        # Whatever the trigger decides, a screen already being sampled counts as still up:
+        # strict to fire, loose to stay (see AnchorMatcher.still_showing).
+        if case["fires"]:
+            assert m.still_showing(band), case["file"]
+    assert not failures, "trigger regressions:\n  " + "\n  ".join(failures)
+
+
+def test_trigger_corpus_covers_both_verdicts():
+    """A corpus of only-VS or only-training cases would pass under a trigger stuck on."""
+    corpus = Path(__file__).resolve().parent / "corpus" / "trigger"
+    cases = json.loads((corpus / "cases.json").read_text(encoding="utf-8"))["cases"]
+    assert sum(c["fires"] for c in cases) >= 3
+    assert sum(not c["fires"] for c in cases) >= 3
+
+
+def test_anchor_requires_a_label_on_each_side_of_the_band():
+    """Synthetic proof of the rule the corpus measures: one label is not a VS screen.
+
+    A real banner carries a points counter per player, near either screen edge. Pasting
+    the template once — anywhere — is what the training room does by accident, and must
+    not fire; pasting it at both edges must.
+    """
+    import numpy as np
+
+    from sf6_scout.capture import AnchorMatcher
+
+    presets = Path(__file__).resolve().parents[1] / "src" / "sf6_scout" / "presets"
+    tmpl = imread_unicode(presets / "anchor-points-zh.png", 0)
+    th, tw = tmpl.shape[:2]
+    rng = np.random.default_rng(7)
+
+    def band(*xs):
+        b = rng.integers(0, 60, size=(th + 20, 3000), dtype=np.uint8)
+        for x in xs:
+            b[10:10 + th, x:x + tw] = tmpl
+        return b
+
+    def matcher(both):
+        return AnchorMatcher([presets / "anchor-points-zh.png"], roi=None, threshold=0.60,
+                             source_height=th, frame_height=th, require_both_sides=both)
+
+    strict, loose = matcher(True), matcher(False)
+    assert strict.matches(band(60, 3000 - tw - 60))     # both players' counters
+    assert not strict.matches(band(60))                 # left only  — not a VS screen
+    assert not strict.matches(band(3000 - tw - 60))     # right only — nor is this
+    # ...while the loose test — used to decide a screen is still up, never to fire —
+    # is satisfied by either one on its own.
+    assert loose.matches(band(60)) and strict.still_showing(band(60))
 
 
 def test_anchor_matcher_rescales_templates_for_the_capture_resolution():
@@ -611,6 +738,24 @@ def test_db_create_for_short_id_distinct_rows():
     b = db.create_for_short_id("BBB")
     assert a != b
     assert len(db.list_opponents()) == 2
+    db.close()
+
+
+def test_db_empty_ocr_signature_never_hits_the_cache():
+    """(NULL, NULL) is not an identity, so it must not match a row.
+
+    A poller-discovered row starts with a short_id and no name until its fetch lands, and
+    a detection that read nothing has the same signature. Live 2026-08-04 a blank
+    training-room read looked that row up, found a real opponent's stats and put their
+    card on screen as a "re-encounter" — an hour after the match it belonged to.
+    """
+    db = _temp_db()
+    row_id = db.create_for_short_id("AAA")
+    db.set_stats(row_id, {"name": "Daigo", "overall_win_rate": 60.0}, None)
+    assert db.get_cached(None, None) is None
+    # A half-known signature is still a signature and must keep working.
+    db.record_ocr("Broly", None, "MR", None, 1.0)
+    assert db.get_cached("Broly", None)["name"] == "Broly"
     db.close()
 
 
