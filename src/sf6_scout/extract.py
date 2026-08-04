@@ -79,13 +79,3 @@ def to_int(value: Any) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
-
-
-def winrate(wins: int | None, losses: int | None) -> float | None:
-    """Win rate as a percentage (0..100), or None if undeterminable."""
-    if wins is None or losses is None:
-        return None
-    total = wins + losses
-    if total <= 0:
-        return None
-    return round(100.0 * wins / total, 1)

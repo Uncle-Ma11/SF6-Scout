@@ -49,12 +49,6 @@ def test_find_array_of():
     assert ex.find_array_of(obj, ["missing"]) is None
 
 
-def test_winrate():
-    assert ex.winrate(3, 1) == 75.0
-    assert ex.winrate(0, 0) is None
-    assert ex.winrate(None, 5) is None
-
-
 # --------------------------------------------------------------------------- ocr parsing
 def test_parse_rating_digit_fixups_and_kind():
     # "MR l85O" -> 1850 (l->1, O->0), kind MR
@@ -681,7 +675,9 @@ def test_flatten_play_captures_battle_stats():
     card = fetcher.flatten_play(_play_props(), short_id="X1")
     assert card.battle_stats["throw_tech"] == 0.3      # "Throw Escapes"
     assert card.battle_stats["corner_time"] == 11.9    # raw blob keeps non-core fields
-    rows = fetcher.battle_stat_rows(card)
+    # selected_stat_rows is what the overlay and the control window both call; going
+    # through it here means the test exercises the display path that actually runs.
+    rows = fetcher.selected_stat_rows(card.battle_stats)
     assert ("Throws", "Throw Escapes", 0.3) in rows
     # Corner Pressure is not one of the core-7 focus stats -> never a display row.
     assert all(g != "Corner Pressure" for g, _, _ in rows)

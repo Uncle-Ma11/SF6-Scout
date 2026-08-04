@@ -63,11 +63,6 @@ def selected_stat_rows(
     return rows
 
 
-def battle_stat_rows(card: ScoutCard) -> list[tuple[str, str, float]]:
-    """Flatten a card's battle_stats into (group, label, value) rows for display."""
-    return selected_stat_rows(card.battle_stats)
-
-
 # ---- overlay stat-selection persistence (which behavioural stats to show) ----
 
 

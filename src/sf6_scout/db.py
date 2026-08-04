@@ -35,11 +35,6 @@ RESOLVED = 1    # mapped to short_id via search + MR/LP disambiguation (a guess)
 CONFIRMED = 2   # short_id confirmed by the battle-log poller (authoritative)
 
 _SCHEMA = """
-CREATE TABLE IF NOT EXISTS kv (
-    key   TEXT PRIMARY KEY,
-    value TEXT
-);
-
 CREATE TABLE IF NOT EXISTS sessions (
     id             TEXT PRIMARY KEY,
     started_at     INTEGER NOT NULL,
@@ -279,27 +274,11 @@ class Database:
             rows = cur.fetchall()
         return [_row_to_dict(r) for r in rows if r is not None]  # type: ignore[misc]
 
-    # ---- kv (buildId cache, misc counters) --------------------------------
-    def kv_get(self, key: str) -> str | None:
-        with self._lock:
-            cur = self._conn.execute("SELECT value FROM kv WHERE key=?", (key,))
-            row = cur.fetchone()
-        return row["value"] if row else None
-
-    def kv_set(self, key: str, value: str) -> None:
-        with self._lock:
-            self._conn.execute(
-                "INSERT INTO kv(key,value) VALUES(?,?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (key, value),
-            )
-            self._conn.commit()
-
     # ---- purge ------------------------------------------------------------
     def purge(self) -> None:
         with self._lock:
             self._conn.executescript(
-                "DELETE FROM opponents; DELETE FROM sessions; DELETE FROM kv;"
+                "DELETE FROM opponents; DELETE FROM sessions;"
             )
             self._conn.commit()
 
