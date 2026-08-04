@@ -537,20 +537,24 @@ class AnchorMatcher:
         one near either screen edge. Nothing else on screen is arranged that way, and that
         is the only property that survives contact with the training room.
 
-        A single label matched anywhere in the band does not distinguish the two, because
-        the template is a picture of CJK glyphs and the training UI is full of CJK text.
-        Live 2026-08-04, over the 24 detections the shipped build saved in one session (15
-        real VS screens, 9 training-room frames — pause menu and matchmaking-while-training),
-        the best-anywhere score was 0.732-0.899 on VS and 0.687-0.742 on training: the
-        ranges OVERLAP, so no threshold on that number can separate them and raising it
-        only starts losing real matches. The training pause menu is what closes the gap —
-        it draws a line of help text ("设置1P的生命槽恢复。…") straight through the band,
-        and the template finds a 0.73 match somewhere inside that glyph run.
+        A single label matched anywhere in the band barely distinguishes the two, because
+        the template is a picture of CJK glyphs and the training UI is full of CJK text —
+        the pause menu draws a line of help text ("设置1P的生命槽恢复。…") straight through
+        the band and the template finds a 0.73 match inside that glyph run. Measured live
+        2026-08-04 over 25 frames (15 real VS; 10 non-VS — pause menu, two other menu tabs,
+        matchmaking-while-training) the best-anywhere score runs 0.768-0.899 on VS against
+        0.687-0.742 on non-VS. That IS separable, at 0.755 — but by **+0.026**, a margin
+        thin enough that it is really just the sample's own gap, and the shipped 0.66 sat
+        well inside the false range.
 
-        Scored per half, the same corpus separates completely — weaker half 0.659-0.881 on
-        VS against 0.439-0.535 on training, a gap of 0.124 with nothing in it. The training
-        frames all score *high on the left and low on the right*, which is exactly the
-        signature of one accidental match rather than two real labels.
+        Scored per half the same frames separate by **+0.123**, 4.7x wider: weaker half
+        0.659-0.881 on VS against 0.439-0.535 on non-VS. The width is the lesser reason to
+        prefer it. The real one is that it follows from what the screen *is* rather than
+        from where one session's numbers happened to fall — every non-VS frame scores high
+        on the left and low on the right, the signature of one accidental match where a VS
+        banner has two real labels. It silences screens it was never fitted to: a training
+        menu tab captured afterwards, with keyboard prompts putting different text in the
+        band, scored 0.741/0.481 and needed no retuning.
         """
         import cv2
 

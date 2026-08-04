@@ -567,10 +567,11 @@ def test_reference_ships_a_universal_trigger_so_nobody_has_to_calibrate():
         assert x == 0 and box_w == w
         m = AnchorMatcher.from_regions(regions, Path("no-such-dir"))
         assert m is not None and m.threshold == pytest.approx(0.60)
-        # ...and each side must clear that on its own. Matched any-of anywhere in the band,
-        # the training-room pause menu scores 0.73 — above what several real VS screens
-        # manage — so the shipped any-of trigger fired in training and no threshold could
-        # have saved it (2026-08-04; see test_trigger_corpus).
+        # ...and each side must clear that on its own. Matched any-of anywhere in the band
+        # the training-room pause menu scores 0.73, so the shipped 0.66 fired on it. Any-of
+        # is separable after retuning (0.755, margin +0.026) but per-half separates by
+        # +0.123 and follows from the banner being symmetric rather than from one session's
+        # numbers (2026-08-04; see test_trigger_corpus).
         assert m.require_both_sides
 
 

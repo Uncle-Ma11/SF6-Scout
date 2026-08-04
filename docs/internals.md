@@ -128,14 +128,19 @@ throw) and centralised constants. Confirm each in a logged-in **headed** browser
   the template, a picture of CJK glyphs, finds a 0.73 match inside that glyph run. Each
   false fire cost 3–20s of OCR, wrote a junk row, and once sent a clipped menu item
   (`重新开始格`, from `重新开始格斗` sitting exactly in the right name box) to the live
-  search at conf 0.96. **No threshold could have fixed it**: over the 24 detections that
-  session saved (15 VS, 9 training) the best-anywhere score was 0.732–0.899 on VS against
-  0.687–0.742 on training — *overlapping*, so raising the bar only starts losing real
-  matches. What separates them is structure, not strength: the VS banner is **symmetric**,
-  one points counter per player, and one accidental match is not. Scored per half the same
-  corpus splits completely — weaker half **0.659–0.881 VS vs 0.439–0.535 training** — so
-  the trigger now requires each half to clear 0.60 (lower than the old single-side 0.66,
-  while the trigger as a whole is far stricter). Strict to fire, **loose to stay**: once a
+  search at conf 0.96. Measured over 25 frames (15 VS; 10 non-VS — the pause menu, two
+  other menu tabs, matchmaking-while-training), best-anywhere scores **0.768–0.899 on VS
+  against 0.687–0.742 on non-VS**. That *is* separable — at 0.755, by **+0.026** — so a
+  retuned any-of threshold would have worked on this sample; the shipped 0.66 simply sat
+  inside the false range. But +0.026 is barely more than the sample's own noise. Scored
+  per half the same frames separate by **+0.123**, 4.7× wider: **0.659–0.881 vs
+  0.439–0.535**. Width is the lesser reason to prefer it. The real one is that it follows
+  from what the screen *is* — the VS banner is **symmetric**, one points counter per
+  player, and one accidental match is not — rather than from where one session's numbers
+  fell. It silences screens it was never fitted to: a menu tab captured afterwards, with
+  keyboard prompts putting different text in the band, scored 0.741/0.481 and needed no
+  retuning. Each half must now clear 0.60 (lower than the old single-side 0.66, while the
+  trigger as a whole is far stricter). Strict to fire, **loose to stay**: once a
   screen is confirmed, `still_showing` keeps the any-of test, because ending a sampling
   run early is not worth a mid-animation occlusion. Ten of those bands — both extremes of
   each class, including the real match that came *closest to not firing* — are committed
