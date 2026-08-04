@@ -111,7 +111,14 @@ class SettingsPage(QWidget):
         self._cal_status = QLabel()
         self._cal_status.setProperty("muted", True)
         self._cal_status.setWordWrap(True)
-        self._btn_cal = QPushButton("Recalibrate…")
+        # "Recalibrate" while it was also on the SCOUT tab; now that this is the only one,
+        # that name implied a first step the user had missed.
+        self._btn_cal = QPushButton("Calibrate reading areas…")
+        self._btn_cal.setToolTip(
+            "Only needed if the line above says otherwise — ultrawide or 16:10 screens, "
+            "a game UI language that isn't packaged, or a window that isn't maximised.\n\n"
+            "Do it on a live VS screen. What you save REPLACES the built-in reading areas "
+            "and trigger for this resolution.")
         self._btn_cal.clicked.connect(self.calibrateRequested)
 
         # -- advanced --------------------------------------------------------
@@ -281,18 +288,41 @@ class SettingsPage(QWidget):
         self.refresh_calibration_status()
 
     def refresh_calibration_status(self) -> None:
+        """Report what the app would ACTUALLY use on this screen, not what files exist.
+
+        This used to answer by looking for a ``<W>x<H>.json`` and calling the trigger
+        MISSING when there wasn't one. Since the universal reference shipped, not having
+        one is the normal, correct state for every 16:9 player — so the line told the
+        majority of users their auto-trigger was broken and told them to recalibrate,
+        which would have replaced a working packaged trigger with a hand-cut one. Ask
+        ``resolve_regions`` instead: it is the same call the capture loop makes, so the
+        answer cannot disagree with reality.
+        """
+        from .capture import resolve_regions  # lazy: pulls in cv2
+
         w, h = physical_screen_size()
-        path = self.settings.find_calibration(f"{w}x{h}")
-        anchor = False
-        if path is not None:
-            try:
-                anchor = bool(json.loads(path.read_text(encoding="utf-8")).get("anchor"))
-            except (OSError, ValueError):
-                anchor = False
-        reading = "per-resolution calibration ✓" if path else "auto-scaled (16:9 reference)"
-        anchor_txt = "✓" if anchor else "MISSING — recalibrate to enable the auto-trigger"
+        try:
+            regions, source = resolve_regions(self.settings, w, h)
+        except (OSError, ValueError, KeyError) as e:  # a hand-edited profile
+            self._cal_status.setText(f"Screen {w}x{h} · calibration unreadable: {e}")
+            return
+        if regions is None:
+            self._cal_status.setText(
+                f"Screen {w}x{h} · <b>no reading areas</b> — {source}. "
+                "Calibrate to use the scout on this screen.")
+            return
+        reading = ("your own calibration ✓" if source.startswith("calibration:")
+                   else "auto-scaled from the packaged 16:9 reference ✓")
+        anchor = regions.anchor
+        if anchor is None:
+            trigger = "<b>none</b> — calibrate to enable the auto-trigger (the poller still runs)"
+        elif anchor.require_both_sides:
+            trigger = "packaged, both players' labels required ✓"
+        else:
+            trigger = ("single-label ✓ — recalibrate to get the stricter both-sides "
+                       "trigger that keeps it out of the training room")
         self._cal_status.setText(
-            f"Screen {w}x{h} · Reading areas: {reading} · Trigger anchor: {anchor_txt}")
+            f"Screen {w}x{h} · Reading areas: {reading} · Trigger: {trigger}")
 
     # ------------------------------------------------------------------ apply
     def collect_changes(self) -> dict:

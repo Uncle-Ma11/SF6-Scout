@@ -698,6 +698,65 @@ def test_anchor_requires_a_label_on_each_side_of_the_band():
     assert loose.matches(band(60)) and strict.still_showing(band(60))
 
 
+def _synthetic_vs_band(*label_xs: int):
+    """A 4K-sized frame with the packaged points label pasted at each x on one row."""
+    import numpy as np
+
+    presets = Path(__file__).resolve().parents[1] / "src" / "sf6_scout" / "presets"
+    tmpl = imread_unicode(presets / "anchor-points-zh.png", 0)
+    th, tw = tmpl.shape[:2]
+    frame = (np.random.default_rng(3).integers(0, 45, size=(2160, 3840), dtype=np.uint8))
+    for x in label_xs:
+        frame[1987:1987 + th, x:x + tw] = tmpl
+    return frame, (295, 1985, 92, 46)   # the operator's drawn box, on that row
+
+
+def test_calibration_keeps_the_both_sides_trigger():
+    """Calibrating must not hand a user the trigger that fired in the training room.
+
+    A calibrated profile OUTRANKS the packaged reference, so this used to be a silent
+    downgrade: the dialog wrote a full-frame, any-of, single-template anchor — exactly
+    what fired nine times in training on 2026-08-04 — and the only people who ever run it
+    are the non-16:9 users who cannot fall back on the reference.
+    """
+    pytest.importorskip("PySide6")
+    from sf6_scout.calibrate import CalibrateDialog
+
+    frame, box = _synthetic_vs_band(300, 3400)   # both players' labels present
+    dlg = CalibrateDialog.__new__(CalibrateDialog)   # no Qt widgets needed
+    dlg.settings = Settings(calibration_dir=Path("no-such-dir"))
+    dlg.frame, (dlg.native_h, dlg.native_w) = frame, frame.shape[:2]
+
+    spec, note = dlg._build_anchor("mine.png", box)
+    assert spec.require_both_sides, note
+    # The band is taken from the operator's row and spans the full width, so BOTH
+    # players' labels are inside it and nothing above or below can contribute.
+    assert spec.roi == (0, 1985, 3840, 46)
+    # Templates come from the PACKAGE, not the drawn crop: they are cut to the label
+    # alone, so they match either player. A crop carrying the number in front matches
+    # only the player it came from, and a hand-drawn box usually carries it.
+    assert spec.template.startswith("anchor-points")
+    assert spec.source_height == 2160
+
+
+def test_calibration_says_so_when_it_can_only_manage_the_loose_trigger():
+    """One label on screen -> no strict trigger, and the operator is told why."""
+    pytest.importorskip("PySide6")
+    from sf6_scout.calibrate import CalibrateDialog
+
+    frame, box = _synthetic_vs_band(300)   # only the left label
+    dlg = CalibrateDialog.__new__(CalibrateDialog)
+    dlg.settings = Settings(calibration_dir=Path("no-such-dir"))
+    dlg.frame, (dlg.native_h, dlg.native_w) = frame, frame.shape[:2]
+
+    spec, note = dlg._build_anchor("mine.png", box)
+    assert not spec.require_both_sides
+    assert "one player" in note.lower()
+    # Even the fallback is better than what shipped: the search is confined to the
+    # operator's row instead of hunting the whole screen.
+    assert spec.roi == (0, 1985, 3840, 46)
+
+
 def test_anchor_matcher_rescales_templates_for_the_capture_resolution():
     # The packaged templates are cut from a 4K frame; a 1080p player's label is half the
     # size. Without rescaling the shipped trigger would only work on 4K screens.

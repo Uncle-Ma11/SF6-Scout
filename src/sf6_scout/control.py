@@ -134,13 +134,16 @@ class ControlWindow(QMainWindow):
         self._btn_auth.setToolTip(
             "Sign in to Buckler's — uses your saved Capcom ID (SETTINGS tab) if set, "
             "otherwise opens a browser window to sign in manually.")
-        self._btn_cal = QPushButton("Calibrate")
+        # Calibrate deliberately does NOT live here — it is on SETTINGS, beside the status
+        # line that says whether you need it. It is a once-ever action for non-16:9 screens,
+        # and finishing it writes a per-resolution profile that OUTRANKS the packaged
+        # reference (see capture.resolve_regions), so an unexplained button next to START
+        # was an invitation to silently replace a working trigger with a hand-cut one.
         self._btn_start = QPushButton("▶ START")
         self._btn_start.setProperty("primary", True)
         self._btn_stop = QPushButton("Stop")
         self._btn_stop.setEnabled(False)
         self._btn_auth.clicked.connect(self.authRequested)
-        self._btn_cal.clicked.connect(self.calibrateRequested)
         self._btn_start.clicked.connect(self._on_start_clicked)
         self._btn_stop.clicked.connect(self._on_stop_clicked)
 
@@ -157,7 +160,7 @@ class ControlWindow(QMainWindow):
         self._log.setStyleSheet("font-family:Consolas,monospace; font-size:11px;")
 
         top = QHBoxLayout()
-        for b in (self._btn_auth, self._btn_cal, self._btn_start, self._btn_stop):
+        for b in (self._btn_auth, self._btn_start, self._btn_stop):
             top.addWidget(b)
         top.addStretch(1)
 
