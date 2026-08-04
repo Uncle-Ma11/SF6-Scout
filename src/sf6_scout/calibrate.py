@@ -316,7 +316,7 @@ class CalibrateDialog(QDialog):
         cross-match at 0.789-0.820, while a hand-drawn box reused as a template — the thing
         this used to save — fires on 10 of 13 and silently misses the rest.
         """
-        from .capture import AnchorMatcher, find_anchor_file  # lazy: cv2
+        from .capture import find_anchor_file  # lazy: cv2
 
         _ax, ay, _aw, ah = box
         band = (0, ay, self.native_w, ah)
