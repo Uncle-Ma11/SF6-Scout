@@ -120,6 +120,19 @@ a = Analysis(
 
 pyz = PYZ(a.pure)
 
+# The .exe's own icon — what Explorer, the taskbar and a Start-menu pin show, i.e. the
+# app's identity *before* it is running and the only one a user sees while deciding
+# whether to trust a 1.3GB download from a stranger. Windows reads it out of the binary,
+# so unlike the window/tray icon it cannot be loaded at runtime and must be a real .ico
+# with several sizes embedded (16 through 256; supply only 256 and Explorer's list views
+# get a blurry downscale). Generate it with tools/make_icons.py.
+#
+# Optional on purpose: PyInstaller raises on a missing icon path, and a build that fails
+# because nobody has drawn a logo yet would be a silly way to block a release. Without it
+# both executables keep PyInstaller's default icon.
+_app_icon = SRC / "sf6_scout" / "presets" / "app-icon.ico"
+APP_ICON = str(_app_icon) if _app_icon.exists() else None
+
 exe = EXE(
     pyz,
     a.scripts,
@@ -136,6 +149,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=APP_ICON,
 )
 
 # A second executable from the same analysis, differing only in having a console.  The app
@@ -159,6 +173,7 @@ exe_selftest = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=APP_ICON,
 )
 
 coll = COLLECT(

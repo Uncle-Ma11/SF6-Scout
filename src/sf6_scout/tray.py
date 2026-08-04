@@ -9,6 +9,8 @@ old floating "compact bar".
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import QObject, QPointF, Qt, Signal, Slot
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap, QPolygonF
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
@@ -30,7 +32,40 @@ def tooltip_text(state: str, opponent: str | None) -> str:
     return f"{base} — idle"
 
 
+# Artwork, if any, lives in presets/ (already bundled by the PyInstaller spec) as
+# app-icon-<size>.png — one file per size. Windows asks for the icon at 16px in the tray
+# and up to 256px on the desktop, and letting Qt downscale one big PNG to 16 turns a logo
+# into mush; supplying the small sizes as their own files is the only way to keep them
+# legible. A single app-icon.png is accepted too, for a quick drop-in.
+_ICON_STEM = "app-icon"
+
+
+def _icon_from_files() -> QIcon | None:
+    """A multi-size QIcon from presets/, or None when no artwork is installed."""
+    d = Path(__file__).parent / "presets"
+    files = sorted(d.glob(f"{_ICON_STEM}-*.png")) + [d / f"{_ICON_STEM}.png"]
+    icon = QIcon()
+    for p in files:
+        if p.exists():
+            icon.addFile(str(p))
+    return None if icon.isNull() else icon
+
+
 def make_app_icon(size: int = 32) -> QIcon:
+    """The app icon: installed artwork if present, else the drawn fallback.
+
+    The fallback is not a placeholder to be embarrassed about — it is what guarantees the
+    window and the tray always have *some* mark even if the artwork is missing from a
+    build or quarantined by antivirus, neither of which should cost the user their tray
+    presence (the tray is how the app is reachable once the game takes focus).
+    """
+    installed = _icon_from_files()
+    if installed is not None:
+        return installed
+    return _drawn_app_icon(size)
+
+
+def _drawn_app_icon(size: int = 32) -> QIcon:
     """The Buckler identity mark as an icon: gold angled banner with a dark '6'."""
     pm = QPixmap(size, size)
     pm.fill(Qt.transparent)
