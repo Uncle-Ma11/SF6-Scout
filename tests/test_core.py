@@ -627,6 +627,42 @@ def test_trigger_corpus_covers_both_verdicts():
     assert sum(not c["fires"] for c in cases) >= 3
 
 
+def test_trigger_corpus_holds_at_every_resolution():
+    """The same verdicts at 1440p/1080p/900p/768p/720p, not just at the captured 4K.
+
+    Every band on file was captured at 4K, and 4K is the one resolution that takes a
+    *different* path: the matcher halves the frame before matching only while the label
+    stays above ``_MIN_TMPL_PX``, so at 1080p — where most players are — the halving is
+    off and both the template ladder and the scores differ. A corpus that only ever
+    exercises the author's own monitor is how a trigger ships working for one person.
+    """
+    import cv2
+
+    from sf6_scout.capture import AnchorMatcher
+
+    corpus = Path(__file__).resolve().parent / "corpus" / "trigger"
+    manifest = json.loads((corpus / "cases.json").read_text(encoding="utf-8"))
+    presets = Path(__file__).resolve().parents[1] / "src" / "sf6_scout" / "presets"
+    spec = json.loads((presets / "reference.json").read_text(encoding="utf-8"))["anchor"]
+
+    failures = []
+    for case in manifest["cases"]:
+        band = imread_unicode(corpus / case["file"], 0)
+        for height in (1440, 1080, 900, 768, 720):
+            scale = height / case["capture_height"]
+            small = cv2.resize(band, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+            m = AnchorMatcher([presets / n for n in spec["templates"]], roi=None,
+                              threshold=spec["threshold"],
+                              source_height=spec["source_height"], frame_height=height,
+                              require_both_sides=bool(spec.get("require_both_sides")))
+            if m.matches(small) != case["fires"]:
+                lo, hi = m.side_scores(small)
+                failures.append(f"{case['file']} at {height}p: "
+                                f"expected {'FIRE' if case['fires'] else 'quiet'}, "
+                                f"sides {lo:.3f}/{hi:.3f}")
+    assert not failures, "trigger differs by resolution:\n  " + "\n  ".join(failures)
+
+
 def test_anchor_requires_a_label_on_each_side_of_the_band():
     """Synthetic proof of the rule the corpus measures: one label is not a VS screen.
 
