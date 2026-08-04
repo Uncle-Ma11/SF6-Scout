@@ -14,11 +14,13 @@ looks at, ~70KB instead of a 2.6MB frame — plus a ground-truth label, and
 
 Usage
 -----
-    PYTHONPATH=src python tools/add_trigger_case.py <dump-dir> --vs        "Master ranked VS banner"
-    PYTHONPATH=src python tools/add_trigger_case.py <dump-dir> --not-vs    "training pause menu"
+    PYTHONPATH=src python tools/add_trigger_case.py <dump-dir>   --vs      "Master ranked VS banner"
+    PYTHONPATH=src python tools/add_trigger_case.py <shot.png>   --not-vs  "training pause menu"
 
-``<dump-dir>`` is a ``data/debug/<timestamp>`` directory; on a packaged build that is
-under ``%LOCALAPPDATA%\\sf6-scout\\data\\debug``.
+Takes either a ``data/debug/<timestamp>`` dump directory — on a packaged build, under
+``%LOCALAPPDATA%\\sf6-scout\\data\\debug`` — or a plain full-screen screenshot. Both
+appear in reports, and a screenshot is what you get when someone catches a screen the
+app never fired on and so never dumped.
 """
 
 from __future__ import annotations
@@ -58,18 +60,20 @@ def _load_manifest() -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("dump", type=Path, help="a data/debug/<timestamp> directory")
+    ap.add_argument("source", type=Path,
+                    help="a data/debug/<timestamp> directory, or a full-screen screenshot")
     truth = ap.add_mutually_exclusive_group(required=True)
     truth.add_argument("--vs", action="store_true", help="this IS a VS screen (must fire)")
     truth.add_argument("--not-vs", action="store_true",
                        help="this is NOT a VS screen (must stay quiet)")
     ap.add_argument("screen", help="what the screen actually is, in a few words")
+    ap.add_argument("--name", help="corpus filename stem (default: the source's own name)")
     args = ap.parse_args()
 
-    frame_path = args.dump / "frame.jpg"
+    frame_path = (args.source / "frame.jpg") if args.source.is_dir() else args.source
     frame = imread_unicode(frame_path) if frame_path.exists() else None
     if frame is None:
-        print(f"no readable frame.jpg in {args.dump}")
+        print(f"no readable frame at {frame_path}")
         return 2
     h, w = frame.shape[:2]
 
@@ -88,7 +92,8 @@ def main() -> int:
     band = crop(frame, regions.anchor.roi)
     gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY) if band.ndim == 3 else band
     CORPUS.mkdir(parents=True, exist_ok=True)
-    name = f"{'vs' if args.vs else 'not-vs'}-{args.dump.name}.jpg"
+    stem = args.name or (args.source.name if args.source.is_dir() else args.source.stem)
+    name = f"{'vs' if args.vs else 'not-vs'}-{stem}.jpg"
     cv2.imencode(".jpg", gray, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tofile(str(CORPUS / name))
 
     # Report what the CURRENT trigger says, so a case that is being added because it is

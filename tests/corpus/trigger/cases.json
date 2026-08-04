@@ -100,6 +100,16 @@
         0.742,
         0.48
       ]
+    },
+    {
+      "file": "not-vs-20260804-training-menu-kbd.jpg",
+      "fires": false,
+      "screen": "training menu 对战环境 tab, keyboard prompts (not in the fix's evidence set)",
+      "capture_height": 2160,
+      "scores_when_added": [
+        0.741,
+        0.481
+      ]
     }
   ]
 }
