@@ -68,11 +68,12 @@ the read you get to take into game 1 instead of game 3.
 
 ## Install
 
-**1. Download `SF6Scout-windows.zip`** from the [Releases page](../../releases).
+**1. [Download `SF6Scout-windows.zip`](../../releases/latest/download/SF6Scout-windows.zip)** —
+or pick a version from the [Releases page](../../releases).
 
-It's a large file. It contains a complete copy of the text-recognition engine, its language
-models, and a browser — the things the app needs to read your screen and look players up.
-Nothing else has to be installed.
+It's a large file, about 1.2 GB. It contains a complete copy of the text-recognition engine,
+its language models, and a browser — the things the app needs to read your screen and look
+players up. Nothing else has to be installed.
 
 **2. Unzip it somewhere you own** — your Desktop, `C:\Games\SF6Scout`, anywhere like that.
 
@@ -90,6 +91,10 @@ If your antivirus quarantines it instead, you'll need to allow it explicitly. No
 is hidden: the app captures your screen, opens a browser, and reads Buckler's. That's an
 unusual enough combination that security software takes an interest, and you're right to be
 careful about what you allow.
+
+Every release publishes a SHA-256 in its notes. It doesn't prove the app is safe — only you
+can decide that — but it does prove the file you downloaded is the file that was published:
+`certutil -hashfile SF6Scout-windows.zip SHA256`.
 
 That's the whole installation. Nothing is written outside the folder you unzipped, apart
 from your settings and match history, which live in `%LOCALAPPDATA%\sf6-scout`.
