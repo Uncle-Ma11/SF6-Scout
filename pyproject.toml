@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sf6-scout"
-version = "0.1.0"
+version = "1.0.0"
 description = "SF6 Live Opponent Scout — read the opponent off the VS screen and show their Buckler's stats live."
 readme = "README.md"
 requires-python = ">=3.11"
