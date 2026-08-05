@@ -54,6 +54,7 @@ from .ocr import (
     OcrAggregator,
     OcrResult,
     engine_for,
+    identify_self,
     legibility,
     pick_opponent,
     recognize_regions,
@@ -121,6 +122,18 @@ def _legibility_note(kept: dict | None, label: str) -> str:
     parts = [f"{field} {entries[0][0]:.0f}"
              for field in ("name", "rating") if (entries := banked.get(field))]
     return f"  [legibility {' '.join(parts)}]" if parts else ""
+
+
+def _self_note(used: dict | None, label: str, me: str | None) -> str:
+    """' [YOU — ...]' for the plate identified as the player's; blank for any other.
+
+    Worth spelling out in the dump because this side is deliberately under-read: a thin
+    read here is the design, not a failure, and the count says how thin.
+    """
+    if label != me:
+        return ""
+    depth = len(((used or {}).get(label) or {}).get("name") or [])
+    return f"  [YOU — {depth} name read(s), no rating, not scouted]"
 
 
 # =============================================================================
@@ -333,18 +346,7 @@ class CaptureWorker(QObject):
             frame = nxt
 
         sampled_s = time.monotonic() - started
-        aggs = {label: OcrAggregator() for label, _ in regions.sides}
-        for label, _side in regions.sides:
-            names, ratings = kept[label]["name"], kept[label]["rating"]
-            for i in range(max(len(names), len(ratings), 1)):
-                n = names[i] if i < len(names) else (0.0, None, None)
-                r = ratings[i] if i < len(ratings) else (0.0, None, None)
-                aggs[label].add(recognize_regions(
-                    name_crop=n[1], rating_crop=r[1], character_crop=n[2],
-                    engine=engine,
-                    upscale=self.settings.ocr_upscale,
-                    rating_kind_hint=regions.rating_kind_hint,
-                ))
+        reads, used, me, note = self._read_plates(regions, kept, engine)
         if floor > 0:
             # Sampling and recognising are reported separately because they differ by two
             # orders of magnitude and lumping them hid that: one merged number read as if
@@ -374,13 +376,19 @@ class CaptureWorker(QObject):
                 log.info("plate legibility per frame: %s -> darkest at frame %d, %s",
                          " ".join(f"{s:.1f}" for s in trace), v[0], v[1])
 
-        reads = {label: agg.best() for label, agg in aggs.items()}
         if self.settings.debug_save_detections:
-            self._dump_detection(frame, regions, reads, kept)
+            self._dump_detection(frame, regions, reads, used, me)
+        # `me` is the side identification `_read_plates` already had to make, and it is fed
+        # in as the answer rather than left for pick_opponent to re-derive from `your_name`.
+        # It has to be: the player's plate was read once and the opponent's in full, so
+        # re-running the similarity test here would weigh a single read against a deeper one
+        # and could hand back the side that was deliberately under-read. The guards that
+        # matter are keyed on the side, not the name, and still apply — nothing readable at
+        # all is still a drop, and so is "the only side that read is yours".
         picked = pick_opponent(
             reads,
-            your_name=self.settings.your_fighter_name,
-            your_side=self.settings.your_side,
+            your_name=None if me else self.settings.your_fighter_name,
+            your_side=me or self.settings.your_side,
         )
         if picked is None:
             # Say so in the LOG, not just the status bar. A dropped detection is the one
@@ -388,13 +396,126 @@ class CaptureWorker(QObject):
             # resolver line — so a silent drop is indistinguishable from the trigger never
             # having fired, which is exactly the confusion the 2026-08-04 training-room
             # false triggers caused while they were being diagnosed.
-            self._say(f"nothing readable on this screen — dropped (read: {reads})")
+            self._say(f"nothing readable on this screen — dropped (read: {reads}){note}")
             return
         label, best = picked
-        log.info("opponent = %s side: name=%r rating=%s%s conf=%.2f  (read: %s)",
+        log.info("opponent = %s side: name=%r rating=%s%s conf=%.2f  (read: %s)%s",
                  label, best.name, best.rating_kind or "", best.rating, best.confidence,
-                 {k: (v.name, v.rating) for k, v in reads.items()})
+                 {k: (v.name, v.rating) for k, v in reads.items()}, note)
         self.opponentDetected.emit(best)
+
+    def _read_plates(self, regions: Regions, kept: dict, engine
+                     ) -> tuple[dict, dict, str | None, str]:
+        """Recognise the banked crops: the opponent's plate in full, the player's barely.
+
+        Returns ``(reads, used, me, note)`` — the per-side aggregate reads, the crops that
+        were actually handed to the recogniser (per side and field, clearest first, which
+        is what the dump is written from), which side is the player, and a line for the log.
+
+        Recognition is ~90% of time-to-card, and half of it used to go on the player's own
+        plate, which no card is ever built from. ``_on_screen`` emits one side; the other
+        survives only in a log line. So of that half:
+
+        * the player's own **rating** was read ``capture_frames_per_detection`` times and
+          consumed by *nothing*;
+        * the player's own **name** was read that many times to answer a single fuzzy
+          yes/no — "is this side me?" — which one read settles by a mile. Your own name
+          comes back damaged like anyone else's ('上手くなりたい' as '上手くなりたし') and
+          still scores ~0.86 where a stranger scores ~0.1.
+
+        Hence the asymmetry: one name read per side to learn who is who, then the opponent
+        alone at full depth. At frames=3 that is 7 recognise passes against the symmetric
+        read's 12; measured 2026-08-05 over 120 corpus crops at 0.78s a name and 0.61s a
+        rating, **8.4s -> 5.0s** (41%). At frames=6 it is 16.8s -> 9.2s (45%) — the probe
+        is a fixed two reads, so the deeper the read the better this pays.
+
+        Replayed over the 40 detection dumps on file, the opponent's name and rating come
+        back identical on all 40 while recognise passes fall 740 -> 454. The player was on
+        the left in 12 of them and the right in 20, which is the constraint that shapes the
+        whole ordering: there is no fixed side to skip, only a side to *identify*.
+
+        The order is forced, not chosen: you cannot know which side is yours until you have
+        read a name from each, so the cheap question comes first. Its answer is re-derived
+        on every detection and cached nowhere — ranked seats the player left or right from
+        one match to the next, and ``your_fighter_name`` changes underneath a running
+        session when the player renames in game and hits SETTINGS -> Refresh.
+
+        Nothing here can cost a card. When the identification does not settle, both plates
+        are read in full and the outcome is exactly what it has always been.
+        """
+        labels = [label for label, _ in regions.sides]
+        aggs = {label: OcrAggregator() for label in labels}
+        # Only the crops that were READ, in the order they were read — so entry 0 is still
+        # the clearest. The dump is written from this rather than from everything banked,
+        # which keeps "the crops on disk are the crops that produced this read" true now
+        # that the two sides are read to different depths, and keeps a replay of the dump
+        # doing what the live detection did.
+        used: dict[str, dict[str, list]] = {
+            label: {"name": [], "rating": []} for label in labels}
+
+        def read(label: str, i: int, *, name: bool = True, extras: bool = True) -> None:
+            """Recognise crop ``i`` of ``label`` into that side's aggregate.
+
+            ``name=False`` skips a name the probe below has already read (the opponent's
+            first crop, which both passes want). ``extras=False`` makes this a probe: the
+            name only, because the rating and the character label are worth nothing on a
+            plate that is about to turn out to be the player's own.
+            """
+            banked = kept[label]
+            n = banked["name"][i] if i < len(banked["name"]) else (0.0, None, None)
+            r = (banked["rating"][i] if extras and i < len(banked["rating"])
+                 else (0.0, None, None))
+            name_crop = n[1] if name else None
+            aggs[label].add(recognize_regions(
+                name_crop=name_crop,
+                rating_crop=r[1],
+                character_crop=n[2] if extras else None,
+                engine=engine,
+                upscale=self.settings.ocr_upscale,
+                rating_kind_hint=regions.rating_kind_hint,
+            ))
+            for field, entry in (("name", n if name else None), ("rating", r)):
+                if entry is not None and entry[1] is not None and entry[1].size:
+                    used[label][field].append(entry)
+
+        your_name = (self.settings.your_fighter_name or "").strip() or None
+        your_side = self.settings.your_side
+        me: str | None = None
+        if len(labels) < 2:
+            pass                              # a single plate: nothing to tell apart
+        elif your_name:
+            # A name read per side, and a second one each only when the first two are too
+            # close to call. That escalation is what stops one damaged read of your own
+            # name from flipping the identification; it costs ~1.6s on the rare screen that
+            # needs it, and fired on none of the 40 detections on file.
+            for depth in (1, 2):
+                if not any(len(kept[label]["name"]) >= depth for label in labels):
+                    break
+                for label in labels:
+                    if len(kept[label]["name"]) >= depth:
+                        read(label, depth - 1, extras=False)
+                me = identify_self(
+                    {label: aggs[label].best().name for label in labels}, your_name)
+                if me is not None:
+                    break
+        elif your_side in ("left", "right"):
+            me = your_side                    # configured outright, so it costs no read
+
+        # Full depth for every side that is not the player's — which, when the question went
+        # unsettled above, is both of them.
+        for label in labels:
+            if label == me:
+                continue
+            for i in range(max(len(kept[label]["name"]), len(kept[label]["rating"]), 1)):
+                read(label, i, name=i >= len(used[label]["name"]))
+
+        if me is None:
+            note = "  [which side is you: unsettled — both plates read in full]"
+        elif aggs[me].frames:
+            note = f"  [you = {me}, on {aggs[me].frames} name read(s); your plate skipped]"
+        else:
+            note = f"  [you = {me} per your_side; your plate not read at all]"
+        return {label: agg.best() for label, agg in aggs.items()}, used, me, note
 
     @staticmethod
     def _plates_settled(kept: dict, want: int, floor: float) -> bool:
@@ -414,7 +535,7 @@ class CaptureWorker(QObject):
     _DEBUG_KEEP = 40
 
     def _dump_detection(self, frame, regions: Regions, reads: dict,
-                        kept: dict | None = None) -> None:
+                        used: dict | None = None, me: str | None = None) -> None:
         """Save the frame + crops + reads for offline diagnosis of OCR edge cases.
 
         A confidently-wrong read is invisible in the moment (the resolver just comes
@@ -422,18 +543,30 @@ class CaptureWorker(QObject):
         saved are the ones actually *read* — which after the legibility pass need not come
         from the frame saved alongside them — so a bad read stays reproducible from the
         exact pixels that produced it. Newest ``_DEBUG_KEEP`` detections are kept,
-        best-effort, never fatal."""
+        best-effort, never fatal.
+
+        That invariant is why this writes ``used`` and not everything the sampler banked.
+        The two sides are read to different depths (``_read_plates``), so the player's own
+        plate contributes one name crop and no rating — and a dump carrying the crops it
+        never read would replay into a *fuller* read than the live one, which is precisely
+        the trap the 'EGO_D  3ATH' fix below removed in the other direction. A side that
+        appears here with one crop and no rating is the record of that decision."""
         try:
             root = self.settings.data_dir / "debug"
             d = root / time.strftime("%Y%m%d-%H%M%S")
             d.mkdir(parents=True, exist_ok=True)
             imwrite_unicode(d / "frame.jpg", frame)
             for label, side in regions.sides:
-                banked = (kept or {}).get(label) or {}
+                banked = (used or {}).get(label) or {}
                 for field, box in (("name", side.name), ("rating", side.rating)):
                     entries = banked.get(field) or []
                     if not entries:
-                        imwrite_unicode(d / f"{label}-{field}.png", crop(frame, box))
+                        # Nothing read for this plate. On the player's side that is the
+                        # point and there is nothing to save; anywhere else it means the
+                        # sampler banked nothing, and the live frame is the best evidence
+                        # available of what the recogniser was looking at.
+                        if label != me:
+                            imwrite_unicode(d / f"{label}-{field}.png", crop(frame, box))
                         continue
                     # EVERY crop that was read, not just the clearest. The aggregator picks
                     # the highest-confidence read across all `capture_frames_per_detection`
@@ -449,7 +582,7 @@ class CaptureWorker(QObject):
             lines = [
                 f"{k}: name={v.name!r} conf={v.name_confidence:.2f} "
                 f"rating={v.rating_kind or ''}{v.rating}"
-                f"{_legibility_note(kept, k)}"
+                f"{_self_note(used, k, me)}{_legibility_note(used, k)}"
                 if v else f"{k}: <no read>"
                 for k, v in reads.items()
             ]

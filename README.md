@@ -257,8 +257,8 @@ editing the email field, which on its own won't switch anything.
 
 | | |
 |---|---|
-| **Fighter name** | Your in-game name. The app uses it to work out **which side of the VS screen is you** — the other side is the opponent. |
-| **Refresh** | Re-reads your Fighter name from your account. **Press this if you renamed yourself in game.** A stale name is worse than none: the app can end up scouting the wrong side, or you. |
+| **Fighter name** | Your in-game name. The app uses it to work out **which side of the VS screen is you** — the other side is the opponent. It also makes the card faster: once your side is known the app stops reading it and spends the time on the opponent instead. |
+| **Refresh** | Re-reads your Fighter name from your account. **Press this if you renamed yourself in game.** A stale name is worse than none: it matches neither side, so the app can end up scouting the wrong one, or you — and it loses the speed-up above, because it falls back to reading both plates. |
 | **CFN id** | Your profile id. Filled in automatically; it never changes. |
 | **Play mode** | Which of your matches the app watches for — rank, casual or hub. |
 | **Your side (fallback)** | Used only if Fighter name is empty. Set it to the side *you* appear on. Leave it on `auto` if your name is filled in. |
@@ -285,7 +285,7 @@ moved. They're here for the rare screen or language that needs them.
 | **Min OCR confidence** | `0.55` | How sure the reader must be before the app acts on a name. **Lower** it and bad reads reach the search; **raise** it and good reads get skipped. Either way the poller still covers the match. |
 | **OCR upscale** | `2.0` | How much the name is magnified before reading. This is the main cost in time-to-card. `2.0` is a floor, not a starting point — below it, reads that currently work start failing. Raising it costs seconds for no measured gain. |
 | **Anchor threshold** | `0.80` | How certain the trigger must be before it decides a VS screen is up. **Only applies to a calibrated profile that fell back to the looser single-label trigger** — the built-in trigger and a properly calibrated one use their own value and ignore this. Raise it if a menu keeps triggering the scout; lower it if VS screens are being missed. |
-| **Frames per detection** | `3` | How many reads of each plate happen before the clearest wins. **This is the main dial on how fast the card appears** — the wait is almost entirely text recognition, and it scales directly: 3 is about 10 seconds, 6 about 20. Raising it helps only when a plate is caught mid-animation and the reads genuinely disagree; on a settled VS screen the extra reads are of the same picture. |
+| **Frames per detection** | `3` | How many reads of the **opponent's** plate happen before the clearest wins. **This is the main dial on how fast the card appears** — the wait is almost entirely text recognition, and it scales directly: 3 is about 5 seconds of reading, 6 about 9. Your own plate is read once no matter what this says, since no card is built from it. Raising it helps only when a plate is caught mid-animation and the reads genuinely disagree; on a settled VS screen the extra reads are of the same picture. |
 | **Poll interval (s)** | `10.0` | How often the app checks Buckler's for your finished matches — the channel that corrects a bad read. Lower means faster correction and more requests. |
 | **Game window title** | `Street Fighter 6` | Which window counts as "the game" for auto-hiding the control window. Point it at any window title to test the behaviour without the game running. |
 

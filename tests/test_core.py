@@ -27,7 +27,13 @@ from sf6_scout.capture import (
 )
 from sf6_scout.config import Settings
 from sf6_scout.db import CONFIRMED, RESOLVED, UNRESOLVED, Database
-from sf6_scout.ocr import OcrAggregator, OcrResult, _MultiLangEngine, pick_opponent
+from sf6_scout.ocr import (
+    OcrAggregator,
+    OcrResult,
+    _MultiLangEngine,
+    identify_self,
+    pick_opponent,
+)
 from sf6_scout.ratelimit import RateLimiter
 
 
@@ -404,6 +410,219 @@ def test_pick_opponent_will_not_scout_you():
     label, opp = pick_opponent({"left": _r("Daigo"), "right": OcrResult()},
                                your_name="shinsangoku")
     assert label == "left" and opp.name == "Daigo"
+
+
+# --------------------------------------------------------------------------- identify_self
+def test_identify_self_settles_on_one_read_per_side():
+    """The premise of the asymmetric read: one name per plate is enough to answer this."""
+    ours = "上手くなりたい"
+    assert identify_self({"left": "G_Money", "right": ours}, ours) == "right"
+    # Ranked seats you on either side from one match to the next — never assume one.
+    assert identify_self({"left": ours, "right": "G_Money"}, ours) == "left"
+    # Your own name comes back damaged like anyone else's and still wins by a mile.
+    assert identify_self({"left": "G_Money", "right": "上手くなりたし"}, ours) == "right"
+    assert identify_self({"left": "Daigo", "right": None}, "Daigo") == "left"
+
+
+def test_identify_self_declines_when_the_name_fits_nobody():
+    """A stale ``your_fighter_name`` is the live failure this has to survive.
+
+    Renamed in game on 2026-07-31 while the configured name stayed behind; it then matched
+    neither side. Picking the best of two bad scores would seat the player at random, so
+    this declines and the caller reads both plates in full — what the app has always done.
+    """
+    assert identify_self({"left": "G_Money", "right": "上手くなりたい"}, "OldName") is None
+    assert identify_self({"left": None, "right": None}, "上手くなりたい") is None
+    assert identify_self({"left": "G_Money", "right": "Daigo"}, None) is None
+    assert identify_self({}, "Daigo") is None
+
+
+def test_identify_self_declines_when_both_sides_look_like_you():
+    """Two similar Fighter IDs across the screen: one read each cannot separate them."""
+    assert identify_self({"left": "Daigo", "right": "Daigo2"}, "Daigo") is None
+    # A stranger alone is still not you, however alone.
+    assert identify_self({"left": "Stranger", "right": None}, "Daigo") is None
+
+
+# ------------------------------------------------------------------- asymmetric plate read
+# (base crop width, what the recogniser returns for it). Widths are the crops' identity —
+# see _WidthScriptedEngine — and are spaced so that no crop's width under one upscale can
+# be mistaken for another's under the other.
+_PLATES = {
+    ("left", "name"): (100, "G_Money"),
+    ("left", "rating"): (200, "MR1522"),
+    ("right", "name"): (140, "上手くなりたい"),
+    ("right", "rating"): (240, "MR1520"),
+}
+
+
+class _WidthScriptedEngine:
+    """Recognises a synthetic crop by its width — the one property that survives preprocess.
+
+    ``read_name``/``read_rating`` grayscale, upscale and filter a crop before the engine
+    ever sees it, so the pixels cannot carry the answer; the width can, exactly. Names are
+    upscaled by ``ocr_upscale`` and ratings by ``read_rating``'s own default, so both
+    divisors are tried and an unscripted width is an error rather than a silent wrong read.
+
+    ``seen`` is then the precise list of crops the read path chose to recognise, in order,
+    which is the thing under test.
+    """
+
+    _UPSCALES = (2.0, 3.0)
+
+    def __init__(self, script: dict | None = None):
+        self.seen: list[int] = []
+        self._script = script if script is not None else {
+            base + i: (text, 0.95) for base, text in _PLATES.values() for i in range(8)}
+
+    def recognize(self, image):
+        for scale in self._UPSCALES:
+            width = int(round(image.shape[1] / scale))
+            if width in self._script:
+                self.seen.append(width)
+                return [self._script[width]]
+        raise AssertionError(f"unscripted crop, preprocessed width {image.shape[1]}")
+
+
+class _StubRegions:
+    """The two things ``_read_plates`` asks a Regions for."""
+
+    rating_kind_hint = "MR"
+    sides = [("left", None), ("right", None)]
+
+
+def _synthetic_plate(width: int):
+    """A flat crop: no ink, so the space-repair pass declines and text passes through."""
+    import numpy as np
+
+    return np.full((8, width, 3), 40, dtype=np.uint8)
+
+
+def _kept(want: int = 3) -> dict:
+    """What the sampler banks — ``want`` crops per plate, clearest first."""
+    return {
+        side: {field: [(30.0, _synthetic_plate(_PLATES[(side, field)][0] + i), None)
+                       for i in range(want)]
+               for field in ("name", "rating")}
+        for side in ("left", "right")
+    }
+
+
+def _capture_worker(**settings):
+    pytest.importorskip("PySide6", reason="CaptureWorker is a QObject")
+    pytest.importorskip("cv2", reason="the read path preprocesses every crop")
+    from PySide6.QtWidgets import QApplication
+
+    from sf6_scout.app import CaptureWorker
+    _app = QApplication.instance() or QApplication([])  # noqa: F841 - lifetime
+    return CaptureWorker(Settings(ocr_upscale=2.0, **settings))
+
+
+def test_read_plates_reads_you_once_and_the_opponent_in_full():
+    """Half the recognition budget used to go on the plate no card is ever built from."""
+    worker = _capture_worker(your_fighter_name="上手くなりたい", your_side="auto")
+    engine = _WidthScriptedEngine()
+    reads, used, me, note = worker._read_plates(_StubRegions(), _kept(3), engine)
+
+    assert me == "right"
+    # The opponent's plate is read exactly as deep as it always was.
+    assert reads["left"].name == "G_Money" and reads["left"].rating == 1522
+    assert [len(used["left"][f]) for f in ("name", "rating")] == [3, 3]
+    # Ours is read once, for the name, and never for the rating — which fed nothing.
+    assert reads["right"].name == "上手くなりたい" and reads["right"].rating is None
+    assert [len(used["right"][f]) for f in ("name", "rating")] == [1, 0]
+    # The whole schedule: a name from each side, then the opponent alone — its first name
+    # already read by the probe, so that pass takes only the rating.
+    assert engine.seen == [100, 140, 200, 101, 201, 102, 202]
+    assert "you = right" in note
+
+
+def test_read_plates_leaves_the_opponent_read_unchanged():
+    """The saving may shorten the read of the player's plate and nothing else."""
+    symmetric = _capture_worker(your_fighter_name=None, your_side="auto")
+    sym_engine = _WidthScriptedEngine()
+    sym, _used, sym_me, _note = symmetric._read_plates(_StubRegions(), _kept(3), sym_engine)
+    assert sym_me is None and len(sym_engine.seen) == 12   # both plates, as it always was
+
+    asymmetric = _capture_worker(your_fighter_name="上手くなりたい", your_side="auto")
+    asym, _u, _m, _n = asymmetric._read_plates(_StubRegions(), _kept(3),
+                                               _WidthScriptedEngine())
+    for field in ("name", "name_confidence", "rating", "rating_kind", "rating_confidence",
+                  "character"):
+        assert getattr(asym["left"], field) == getattr(sym["left"], field), field
+
+
+def test_read_plates_re_asks_which_side_is_you_every_time():
+    """Ranked seats the player left or right per match, so this is decided per detection."""
+    worker = _capture_worker(your_fighter_name="G_Money", your_side="auto")
+    engine = _WidthScriptedEngine()
+    reads, used, me, _note = worker._read_plates(_StubRegions(), _kept(3), engine)
+
+    assert me == "left"
+    assert [len(used["left"][f]) for f in ("name", "rating")] == [1, 0]
+    assert reads["right"].name == "上手くなりたい" and reads["right"].rating == 1520
+    assert engine.seen == [100, 140, 240, 141, 241, 142, 242]
+
+
+def test_read_plates_follows_a_rename_mid_session():
+    """``your_fighter_name`` is live — renamed in game, then SETTINGS -> Refresh.
+
+    A stale name costs the saving, never a card: the read falls back to both plates in
+    full, and because the probe reads are kept it costs no more than it always did.
+    """
+    worker = _capture_worker(your_fighter_name="OldName", your_side="auto")
+    stale = _WidthScriptedEngine()
+    reads, _used, me, note = worker._read_plates(_StubRegions(), _kept(3), stale)
+    assert me is None and "unsettled" in note
+    assert len(stale.seen) == 12                       # exactly the symmetric read
+    assert reads["left"].rating == 1522 and reads["right"].rating == 1520
+
+    worker.settings.your_fighter_name = "上手くなりたい"   # what Refresh writes back
+    renamed = _WidthScriptedEngine()
+    _r, _u, me, _n = worker._read_plates(_StubRegions(), _kept(3), renamed)
+    assert me == "right" and len(renamed.seen) == 7
+
+
+def test_read_plates_takes_your_side_at_its_word():
+    """With no name to compare against, a configured side settles it for free."""
+    worker = _capture_worker(your_fighter_name=None, your_side="right")
+    engine = _WidthScriptedEngine()
+    reads, used, me, note = worker._read_plates(_StubRegions(), _kept(3), engine)
+
+    assert me == "right" and "per your_side" in note
+    assert used["right"] == {"name": [], "rating": []}   # not read at all, not even once
+    assert reads["right"].name is None
+    assert engine.seen == [100, 200, 101, 201, 102, 202]
+
+
+def test_dump_saves_only_the_crops_that_were_read(tmp_path):
+    """A dump holding crops the live read never made replays into a different answer.
+
+    The two plates are now read to different depths, so "the crops on disk are the crops
+    that produced this read" only stays true if the dump is written from what was read.
+    """
+    pytest.importorskip("PySide6", reason="CaptureWorker is a QObject")
+    pytest.importorskip("cv2", reason="dumps are written with imwrite")
+    import numpy as np
+
+    worker = _capture_worker(your_fighter_name="上手くなりたい", your_side="auto",
+                             data_dir=tmp_path)
+    reads, used, me, _note = worker._read_plates(_StubRegions(), _kept(3),
+                                                 _WidthScriptedEngine())
+    regions, _source = resolve_regions(Settings(), 1920, 1080)
+    worker._dump_detection(np.zeros((1080, 1920, 3), dtype=np.uint8),
+                           regions, reads, used, me)
+
+    dumps = list((tmp_path / "debug").iterdir())
+    assert len(dumps) == 1
+    saved = {p.name for p in dumps[0].iterdir()}
+    # The opponent: every crop read, so a winning text from a later one stays reproducible.
+    assert {"left-name.png", "left-name-2.png", "left-name-3.png",
+            "left-rating.png", "left-rating-2.png", "left-rating-3.png"} <= saved
+    # The player: the single name crop the side was identified from, and no rating at all.
+    assert "right-name.png" in saved
+    assert not [n for n in saved if n.startswith(("right-rating", "right-name-"))]
+    assert "[YOU" in (dumps[0] / "reads.txt").read_text(encoding="utf-8")
 
 
 # --------------------------------------------------------------------------- capture backend

@@ -718,6 +718,48 @@ def _readable(res: OcrResult | None) -> bool:
 # and '上手 なりたい' on 2026-08-04, both ~0.86 similar), while a stranger's sits near 0.
 _SELF_SIMILARITY = 0.6
 
+# How far clear of the other side your side has to be before ONE read each has settled it.
+# The two scores are normally nowhere near each other: across the 32 detections on file
+# that identified a side, the gap runs 0.86 to 1.00 (median 1.00), because a stranger's
+# name scores near 0 against yours. So this leaves ample room for a damaged read of your
+# own name while still catching what it is for — two genuinely similar Fighter IDs, e.g.
+# 'Daigo' against a 'Daigo2' across the screen, which sit 0.09 apart. It never fired on
+# any of the 40 dumps.
+_SELF_MARGIN = 0.25
+
+
+def identify_self(names: dict[str, str | None], your_name: str | None) -> str | None:
+    """Which side of the VS screen is the PLAYER, judged on one name per side.
+
+    Returns the label, or ``None`` when these reads do not settle it — the caller is then
+    expected to read more (a second crop per side) or to fall back to reading both sides in
+    full and letting :func:`pick_opponent` decide on the deeper evidence.
+
+    This is the same question :func:`pick_opponent` answers, asked earlier and on less: the
+    point is to reach it after one cheap name read per side rather than after reading both
+    plates in full, because everything read for the player's own side past this question is
+    thrown away (see ``CaptureWorker._read_plates``). Two ways it declines to answer:
+
+    * **Neither side looks like you** — the best score is under :data:`_SELF_SIMILARITY`.
+      Usually a stale ``your_fighter_name``: rename in game and the configured name matches
+      neither side (live 2026-07-31). Guessing from a name that fits nobody is worse than
+      reading both sides.
+    * **Both sides look like you** — the scores are within :data:`_SELF_MARGIN`. Similar
+      Fighter IDs, or your own name damaged into the shape of your opponent's.
+
+    ``your_name`` is passed in per call and deliberately never cached anywhere: it is live
+    (rename in game, then SETTINGS -> Refresh) and ranked seats you on either side from one
+    match to the next, so both halves of this question are re-asked every detection.
+    """
+    if not your_name:
+        return None
+    scored = sorted(((_name_similarity(name, your_name), label)
+                     for label, name in names.items()), reverse=True)
+    if not scored or scored[0][0] < _SELF_SIMILARITY:
+        return None
+    runner_up = scored[1][0] if len(scored) > 1 else 0.0
+    return scored[0][1] if scored[0][0] - runner_up >= _SELF_MARGIN else None
+
 
 def pick_opponent(
     sides: dict[str, OcrResult | None],

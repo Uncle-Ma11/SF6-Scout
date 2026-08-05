@@ -42,6 +42,7 @@ from sf6_scout.db import Database  # noqa: E402
 from sf6_scout.ocr import (  # noqa: E402
     OcrAggregator,
     engine_for,
+    identify_self,
     legibility,
     pick_opponent,
     recognize_regions,
@@ -53,11 +54,16 @@ SIDES = ("left", "right")
 def _load_all(dump: Path, side: str, field: str) -> list[tuple[str, object]]:
     """Every crop of this plate that the app READ, clearest first.
 
-    The live loop OCRs ``capture_frames_per_detection`` crops per plate and keeps the
-    highest-confidence read across all of them, so the text that reached the card can come
-    from any one — the clearest is merely the first tried. Dumps written before 2026-08-03
-    saved only that one, which is why replaying the 'EGO_D  3ATH' corruption returned the
-    *correct* name: the crop that produced the bad read had never been written to disk.
+    The live loop OCRs ``capture_frames_per_detection`` crops of the *opponent's* plate and
+    keeps the highest-confidence read across all of them, so the text that reached the card
+    can come from any one — the clearest is merely the first tried. Dumps written before
+    2026-08-03 saved only that one, which is why replaying the 'EGO_D  3ATH' corruption
+    returned the *correct* name: the crop that produced the bad read had never been written
+    to disk.
+
+    A side holding one name crop and no rating is the player's own: since 2026-08-05 that
+    plate is read once, to identify the side, and never scouted. Replaying what is on disk
+    therefore reproduces the live read on both sides without needing to know which was which.
     """
     def index(p: Path) -> int:
         m = re.search(r"-(\d+)\.png$", p.name)
@@ -138,7 +144,17 @@ def main() -> int:
             print(f"      {'':26} ** winner came from a later crop; clearest read "
                   f"{per_crop[0][1].name!r} **")
 
-    picked = pick_opponent(reads, your_name=s.your_fighter_name, your_side=s.your_side)
+    # Which side is the player — the question the live read answers *first*, on one name
+    # per side, so it can then skip that plate (see CaptureWorker._read_plates). Replayed
+    # here on the aggregate rather than on the probe crop, which is the same thing whenever
+    # the dump came from the asymmetric read: that side has only the one crop.
+    me = (identify_self({side: reads[side].name for side in SIDES}, s.your_fighter_name)
+          or (s.your_side if s.your_side in SIDES else None))
+    print(f"      {'-> you are':26} {me or '<unsettled — both plates read in full>'}"
+          f"   (your_fighter_name={s.your_fighter_name!r})")
+    picked = pick_opponent(reads,
+                           your_name=None if me else s.your_fighter_name,
+                           your_side=me or s.your_side)
     if picked is None:
         print("      -> no readable side; the detection would be dropped")
         return 1

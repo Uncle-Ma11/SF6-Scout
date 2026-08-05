@@ -39,8 +39,9 @@ throw) and centralised constants. Confirm each in a logged-in **headed** browser
 `SF6_HEADLESS=false`, open DevTools) and fix the one spot noted:
 
 - [ ] **Loading-screen layout** — anchor + region coords per resolution. The VS screen shows
-      **two players** (the scout reads both sides and picks the opponent — the side that isn't
-      you, via `SF6_YOUR_FIGHTER_NAME` / `SF6_YOUR_SIDE`). Each banner stacks 3 lines: **player
+      **two players** (the scout reads a name from both sides to find the one that isn't you,
+      via `SF6_YOUR_FIGHTER_NAME` / `SF6_YOUR_SIDE`, then reads that side in full). Each
+      banner stacks 3 lines: **player
       name** (top) → **club name** (middle, with the club icon) → comment (bottom). Box the
       **top/name** line (e.g. `上手くなりたい`), *not* the club line (e.g. `shinsangoku`).
       Player names are often CJK; the default `SF6_OCR_LANG=ch` reads Latin + Chinese +
@@ -211,13 +212,37 @@ throw) and centralised constants. Confirm each in a logged-in **headed** browser
 - **Time-to-card is ~90% OCR** (measured 2026-08-03). Per sampled frame: scoring all four
   regions 0.8ms, the anchor template match 2.2ms, and a hardcoded 120ms sleep — 123ms
   total, so sampling three frames costs **0.4s**. One `recognize_regions` pass costs
-  **~1.2s** (`read_name` 63%, `read_rating` 31%), and it runs
-  `capture_frames_per_detection` × 2 sides times. Recognition scales almost linearly with
+  **~1.4s** (`read_name` 0.78s at upscale 2.0, `read_rating` 0.61s at its own 3.0 —
+  re-measured 2026-08-05 over 120 corpus crops). It runs `capture_frames_per_detection`
+  times for the opponent and **once** for you (see the asymmetric read below), where it
+  used to run for both sides. Recognition scales almost linearly with
   `SF6_OCR_UPSCALE`, so that setting is the main latency lever: across the 90 name and 90
   rating crops in the corpus, **2.0× is byte-identical to 2.5×** for 31% less time (6.8s →
   4.7s per detection), and the default moved accordingly. 2.0 is a floor, not a starting
   point — below it the reads that break are the ones earlier fixes recovered (`ufo cult`
   loses its real space at 1.5×; the FishBird rating goes `MR1537` → `None` at 1.0×).
+- **The two plates are read to different depths** (`CaptureWorker._read_plates`,
+  2026-08-05). Half the recognition budget used to go on the player's own plate, which no
+  card is ever built from: `_on_screen` emits one side, so your own **rating** was read
+  `capture_frames_per_detection` times and consumed by *nothing*, and your own **name** was
+  read that many times to answer one fuzzy "is this side me?" that a single read settles —
+  your name comes back damaged like anyone's (`上手くなりたい` → `上手くなりたし`) and still
+  scores ~0.86 where a stranger scores ~0.1. So: one name read per side (`ocr.identify_self`)
+  to learn who is who, then the opponent alone at full depth, reusing the probe's read of
+  its first crop. **8.4s → 5.0s at frames=3** (41%), 16.8s → 9.2s at frames=6 (45%).
+  Replaying the 40 dumps on file, the opponent's name and rating are identical on all 40
+  while recognise passes fall 740 → 454.
+  The ordering is forced and two live constraints shape it. **You can be on either side** —
+  ranked reseats you per match, and across those 40 dumps the player was left in 12 and
+  right in 20 — so there is no fixed side to skip, only a side to identify, every
+  detection. And **`SF6_YOUR_FIGHTER_NAME` is live**: rename in game, hit SETTINGS →
+  Refresh, and it changes under a running session, so it is re-read per detection and
+  cached nowhere (a stale name matched neither side live on 2026-07-31). When the
+  identification does not settle — a name that fits nobody, or two Fighter IDs too similar
+  to separate — both plates are read in full, and because the probe reads are kept rather
+  than repeated that fallback costs *exactly* what the old symmetric read cost. Verified on
+  the 8 of 40 dumps that identify no side (the training-room false triggers): 4→4, 8→8,
+  20→20, 24→24 passes.
 - **Banner decor abutting the name** (live 2026-08-02) — the 2026-07-30 position rule has
   a limit. A Zangief banner rendered `ЕСОКРУШИМЫЙ` at the *same size and baseline* with a
   **6px** gap after `BadGiefPlayer4`, so `_name_run`'s 0.75×line-height threshold could
@@ -253,15 +278,19 @@ throw) and centralised constants. Confirm each in a logged-in **headed** browser
   directions, `candidate_queries` now also offers the **de-spaced** read, second — a name
   whose spaces are real matches on the full read first, so it costs a search only when the
   spacing is already in doubt.
-- **Detection dumps save every crop that was read**, not just the clearest — `_on_screen`
-  OCRs `capture_frames_per_detection` (3) crops per plate and the aggregator keeps the
-  highest-confidence *text*, so the winner can come from any of them. Saving only the first
-  made the failure above unreproducible: replaying the dump returned the correct name,
-  because the crop that produced the bad read was never written. Extra crops land as
-  `<side>-<field>-2.png`…; the clearest keeps the plain name. ~0.8 MB per dump on top of
-  the 2.2 MB frame. `tools/replay_detection.py` reads them all and flags when the winning
-  text did not come from the clearest crop — the signature of this class of bug, since
-  confidence is scored *before* the spacing pass rewrites the text.
+- **Detection dumps save every crop that was read** — and *only* those, which is what keeps
+  a replay honest. The opponent's plate contributes `capture_frames_per_detection` (3) name
+  and rating crops, because the aggregator keeps the highest-confidence *text* and the
+  winner can come from any of them: saving only the first made the failure above
+  unreproducible, since the crop that produced the bad read was never written. The player's
+  plate contributes the one name crop its side was identified from and no rating at all, so
+  a dump showing one crop and no rating on a side **is** the record that the asymmetric read
+  fired there; `reads.txt` marks it `[YOU — …]`. Writing the crops the sampler banked but
+  never read would replay into a *fuller* read than the live one — the same trap in the
+  other direction. Extra crops land as `<side>-<field>-2.png`…; the clearest keeps the plain
+  name. ~0.8 MB per dump on top of the 2.2 MB frame. `tools/replay_detection.py` reads them
+  all and flags when the winning text did not come from the clearest crop — the signature of
+  this class of bug, since confidence is scored *before* the spacing pass rewrites the text.
 - **Sub-Master ratings are deliberately unsupported** (product call 2026-08-02: reading
   accuracy and latency beat rank coverage). Below Master the same box shows LP, which is
   5–6 digits, and the parser used to hand that back labelled `MR` — `16675` → a
