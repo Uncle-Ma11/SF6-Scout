@@ -10,6 +10,10 @@ calibration/
 # not needed by the code/tests. Keep them out of history (regenerate as needed).
 raw_images/
 logs/
+# Detection corpus — same reasoning: the name crops are pictures of real players' Fighter
+# IDs. Build your own from your dumps with tools/add_detection_case.py; the tests that read
+# it skip when it isn't there.
+tests/corpus/detection/
 
 # --- Python ---
 __pycache__/

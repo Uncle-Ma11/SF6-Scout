@@ -291,6 +291,21 @@ throw) and centralised constants. Confirm each in a logged-in **headed** browser
   name. ~0.8 MB per dump on top of the 2.2 MB frame. `tools/replay_detection.py` reads them
   all and flags when the winning text did not come from the clearest crop — the signature of
   this class of bug, since confidence is scored *before* the spacing pass rewrites the text.
+- **Dumps rotate; the ones that mattered get promoted.** Only the newest 40 survive on disk,
+  so roughly forty matches of play destroys the evidence for anything not yet committed —
+  and since 2026-08-05 a dump no longer even contains the player's plate at depth, so the
+  read that was replaced cannot be reconstructed from a new one. `tools/add_detection_case.py`
+  stores a dump under `tests/corpus/detection`: the crops (PNG, and they must stay lossless
+  — unlike the trigger's anchor bands, JPEG artifacts would change the text) plus the reads
+  the recogniser returned for each. The corpus is **gitignored** — the name crops are
+  pictures of real players' Fighter IDs, the same call `.gitignore` already makes for
+  `raw_images/` — so it is per-machine and the tests that read it skip when it is absent.
+  Build one from your own dumps before touching the read path. `test_detection_corpus` replays the recorded text
+  through the real scheduling, aggregation and side-identification logic, so it asserts the
+  decision layer over real-world reads in milliseconds and without an OCR install; the
+  pixels stay for putting the *recogniser* back over them after an upscale or engine change.
+  A second test asserts the corpus still covers both seatings and a screen that reads
+  nothing — a corpus of one seating would pass under code that assumed a fixed side.
 - **Sub-Master ratings are deliberately unsupported** (product call 2026-08-02: reading
   accuracy and latency beat rank coverage). Below Master the same box shows LP, which is
   5–6 digits, and the parser used to hand that back labelled `MR` — `16675` → a

@@ -625,6 +625,116 @@ def test_dump_saves_only_the_crops_that_were_read(tmp_path):
     assert "[YOU" in (dumps[0] / "reads.txt").read_text(encoding="utf-8")
 
 
+# ------------------------------------------------------------------- detection corpus
+def _corpus_crop_order(filename: str) -> int:
+    """Dumps write the clearest crop unsuffixed and the later ones '-2', '-3'."""
+    import re
+
+    m = re.search(r"-(\d+)\.png$", filename)
+    return int(m.group(1)) if m else 1
+
+
+def _corpus_case(case: dict):
+    """``(kept, engine)`` for a corpus case — stand-in crops carrying its recorded reads.
+
+    The corpus keeps the real pixels so `tools/replay_detection.py` can put the *recogniser*
+    back over them after an upscale or engine change. This test is about everything after
+    recognition — which crops get read, how they aggregate, which side is you, which side
+    gets scouted — so it replays the recorded text over synthetic crops instead, and stays
+    an OCR-free millisecond test rather than a seven-minute one.
+    """
+    script, kept = {}, {}
+    for side in ("left", "right"):
+        kept[side] = {}
+        for field in ("name", "rating"):
+            base = _PLATES[(side, field)][0]
+            files = sorted((f for f in case["reads"] if f.startswith(f"{side}-{field}")),
+                           key=_corpus_crop_order)
+            entries = []
+            for i, filename in enumerate(files):
+                read = case["reads"][filename]
+                if field == "name":
+                    text = read["name"] or ""
+                else:
+                    text = (f"{read['kind'] or 'MR'}{read['rating']}"
+                            if read["rating"] is not None else "")
+                script[base + i] = (text, read["conf"])
+                entries.append((30.0, _synthetic_plate(base + i), None))
+            kept[side][field] = entries
+    return kept, _WidthScriptedEngine(script)
+
+
+def _detection_corpus() -> dict:
+    """The local detection corpus, or a skip when this machine has none.
+
+    The crops are pictures of real players' Fighter IDs, so the corpus is gitignored and
+    lives only where it was recorded — the same call `.gitignore` already makes for
+    `raw_images/`. Build one from your own dumps with `tools/add_detection_case.py`.
+    """
+    manifest = Path(__file__).resolve().parent / "corpus" / "detection" / "cases.json"
+    if not manifest.exists():
+        pytest.skip("no local detection corpus — build one with tools/add_detection_case.py")
+    return json.loads(manifest.read_text(encoding="utf-8"))
+
+
+def test_detection_corpus():
+    """Real VS-screen reads: still the same side identified, still the same opponent.
+
+    Every case here is a detection this installation actually made, stored by
+    `tools/add_detection_case.py`. The labels are not hand-written — they are what the code
+    produced — but they were cross-checked once against the pre-2026-08-05 symmetric read,
+    which agreed on all 40. So this locks in a verified answer: a change that moves any of
+    it has to be justified rather than merely noticed, which is the whole reason the plates
+    can now be read to different depths at all.
+    """
+    manifest = _detection_corpus()
+    corpus = Path(__file__).resolve().parent / "corpus" / "detection"
+    cases = manifest["cases"]
+    assert cases, "the detection corpus is empty"
+    worker = _capture_worker(your_fighter_name=manifest["your_fighter_name"],
+                            your_side="auto")
+
+    for case in cases:
+        where = case["dir"]
+        kept, engine = _corpus_case(case)
+        reads, used, me, _note = worker._read_plates(_StubRegions(), kept, engine)
+        assert me == case["you"], f"{where}: which side is you changed"
+        if me:
+            # The point of the whole exercise: your plate costs one name read and no
+            # rating read, whatever capture_frames_per_detection says.
+            assert used[me]["rating"] == [], f"{where}: read your own rating"
+            assert len(used[me]["name"]) <= 2, f"{where}: read your own name too often"
+
+        picked = pick_opponent(reads,
+                               your_name=None if me else manifest["your_fighter_name"],
+                               your_side=me or "auto")
+        if case["opponent"] is None:
+            assert picked is None, f"{where}: a dropped screen now produces a detection"
+            continue
+        label, res = picked
+        assert (label, res.name, res.rating) == (
+            case["opponent"]["side"], case["opponent"]["name"],
+            case["opponent"]["rating"]), where
+        # The pixels the case was recorded from are still on disk, so the recogniser can
+        # be put back over them when the reads themselves come into question.
+        missing = [f for f in case["reads"] if not (corpus / where / f).exists()]
+        assert not missing, f"{where}: crops missing from the corpus: {missing}"
+
+
+def test_detection_corpus_covers_both_seatings_and_a_drop():
+    """A corpus of one seating would pass under code that assumed a fixed side.
+
+    Ranked reseats the player per match, so both have to be represented — and so does the
+    screen that yields nothing, which is the only case that exercises reading both plates
+    in full.
+    """
+    cases = _detection_corpus()["cases"]
+    seatings = {c["you"] for c in cases}
+    assert {"left", "right"} <= seatings, f"only seen on {seatings}"
+    assert any(c["you"] is None for c in cases), "no case where the side goes unidentified"
+    assert any(c["opponent"] is None for c in cases), "no case that drops the detection"
+
+
 # --------------------------------------------------------------------------- capture backend
 class _FakeDxCam:
     """Stands in for a DXCamera, including the released-and-cannot-be-reused rule."""
