@@ -254,7 +254,7 @@ throw) and centralised constants. Confirm each in a logged-in **headed** browser
   whose spaces are real matches on the full read first, so it costs a search only when the
   spacing is already in doubt.
 - **Detection dumps save every crop that was read**, not just the clearest — `_on_screen`
-  OCRs `capture_frames_per_detection` (6) crops per plate and the aggregator keeps the
+  OCRs `capture_frames_per_detection` (3) crops per plate and the aggregator keeps the
   highest-confidence *text*, so the winner can come from any of them. Saving only the first
   made the failure above unreproducible: replaying the dump returned the correct name,
   because the crop that produced the bad read was never written. Extra crops land as

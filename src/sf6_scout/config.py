@@ -122,7 +122,26 @@ class Settings(BaseSettings):
     # OpenCV template-match score [0..1] required to fire the loading-screen trigger.
     anchor_match_threshold: float = Field(default=0.80, ge=0.0, le=1.0)
     # How many frames to OCR across the loading window before picking best-confidence.
-    capture_frames_per_detection: int = Field(default=6, ge=1, le=30)
+    #
+    # 6 -> 3 on 2026-08-05. This is the single biggest term in time-to-card: recognition is
+    # ~90% of it and scales linearly here, so 6 costs ~20s against ~10s at 3. The 6 was set
+    # before ocr_upscale dropped to 2.0 and halved the per-call cost, and was never
+    # re-derived afterwards.
+    #
+    # What the extra frames were buying, measured over the 160 plates on file: mostly
+    # nothing. 23% of the crops the app OCR'd were *pixel-identical* to one it had already
+    # read — once the VS banner settles, dxcam keeps handing back the same frame and the
+    # sampler banks it again. Replaying real dumps at 1/2/3/6 returned byte-identical names
+    # and ratings on every settled plate.
+    #
+    # Where it does buy something is the plates whose crops genuinely differ, and the cost
+    # is bounded and one-sided: across 6 such plates, 3 vs 6 never changed the OPPONENT's
+    # name or any rating — the two differences were both on the player's own kana name
+    # ('上手くなりたし' for '上手くなりたい'), which is only ever fed to a fuzzy similarity
+    # test that a damaged read still wins by ~0.86 against a stranger's ~0.1. A worse read
+    # costs latency, never a wrong card: the resolver declines to guess and the poller
+    # names the opponent ~10s later regardless.
+    capture_frames_per_detection: int = Field(default=3, ge=1, le=30)
     # Stroke energy a plate crop must carry before it is worth OCR'ing at all. The name
     # region is opaque (white text, dark outline, over the character render) and reads over
     # the brightest art in the game; what darkens a crop is the bright effect at the start
