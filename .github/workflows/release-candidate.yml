@@ -17,6 +17,12 @@ on:
         required: true
         type: string
 
+# pip inspect includes non-ASCII package metadata; Windows defaults to cp1252 when
+# stdout is redirected. Use UTF-8 for every Python subprocess and packaged selftest.
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: utf-8
+
 permissions:
   contents: read
 

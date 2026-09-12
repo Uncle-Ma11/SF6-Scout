@@ -53,7 +53,7 @@ Fork PRs receive normal regression checks but do not run the large Windows packa
    verify eligibility before relying on them. Do not remove a gate simply to make it green.
 
 These settings are administrative repository state; the YAML does not configure them.
-This implementation has not pushed changes or published a release.
+Pushing these files starts PR checks; it does not merge changes or publish a release.
 
 ## Daily development
 
