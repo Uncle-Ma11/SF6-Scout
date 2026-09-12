@@ -1,0 +1,7 @@
+{
+  "pyproject.toml": "03af4fba3b30b9005f19983646f7866872288d63378875bf8e13b9f938b7c08f",
+  "requirements/ci.in": "6f87b0ec7530ec2e1152e557cf32d2990ddb8d2f83b027f56e19e994f1035704",
+  "requirements/release.in": "98f69743266954480c981826f62f2f21a855ae54260b69966dff9220c7e14b23",
+  "requirements/ci.txt": "a4b7f907d58efe48ca3233a74210a16c9b41b4dcbe64d3c200269fa41d553d8a",
+  "requirements/release.txt": "505f5e9f7c32f91cebc55936a4b9030047ebf130517d170d9d9da5fad9c3e1e7"
+}

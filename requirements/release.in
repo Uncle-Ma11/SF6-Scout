@@ -1,0 +1,11 @@
+# Keep the known installed OCR/browser build baseline until an update is validated.
+# Compile with pyproject.toml --extra dev --extra paddle --extra stealth.
+pyinstaller==6.21.0
+paddleocr==3.7.0
+paddlepaddle==3.3.1
+paddlex==3.7.1
+playwright==1.60.0
+playwright-stealth==2.0.3
+Cython>=3
+hatchling>=1.27
+

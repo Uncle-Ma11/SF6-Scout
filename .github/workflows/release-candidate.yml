@@ -1,0 +1,124 @@
+name: Release candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Stable release tag matching pyproject.toml (for example v1.0.1)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-candidate-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: verify
+    runs-on: windows-2022
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Only build reviewed default-branch code
+        env:
+          BRANCH: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if ($env:BRANCH -ne $env:DEFAULT_BRANCH) { throw 'Dispatch from the default branch' }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+      - name: Install locked release environment
+        run: |
+          python -m pip install --require-hashes -r requirements/release.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --no-deps --no-build-isolation .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+      - name: Verify using the exact release dependency versions
+        run: python tools/verify_release.py --ci
+      - name: Prepare browser and OCR assets
+        run: |
+          python -m playwright install chromium
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/prepare_release_models.py
+      - name: Build once
+        run: python packaging/build.py --zip
+      - name: Record artifact identity and dependency inventory
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          CANDIDATE_SHA: ${{ github.sha }}
+          CANDIDATE_RUN: ${{ github.run_id }}
+        run: |
+          python tools/release_artifact.py manifest --archive dist/SF6Scout-windows.zip --tag "$env:RELEASE_TAG" --commit "$env:CANDIDATE_SHA" --run-id "$env:CANDIDATE_RUN"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip inspect > dist/dependencies.json
+      - name: Attest ZIP provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/SF6Scout-windows.zip
+      - name: Retain immutable candidate
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: candidate-${{ github.run_id }}
+          path: |
+            dist/SF6Scout-windows.zip
+            dist/candidate.json
+            dist/SHA256SUMS
+            dist/dependencies.json
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-tests-${{ github.run_id }}
+          path: |
+            data/validation/**/summary.json
+            data/validation/**/tests.xml
+            data/validation/**/pytest.txt
+          if-no-files-found: warn
+
+  packaged-smoke:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: candidate-${{ github.run_id }}
+          path: candidate
+      - name: Verify and run ZIP on a fresh runner without source or developer caches
+        run: |
+          $manifest = Get-Content candidate/candidate.json | ConvertFrom-Json
+          $actual = (Get-FileHash candidate/SF6Scout-windows.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $manifest.sha256) { throw 'Candidate hash mismatch' }
+          Expand-Archive candidate/SF6Scout-windows.zip -DestinationPath "$env:RUNNER_TEMP/smoke"
+          $env:LOCALAPPDATA = "$env:RUNNER_TEMP/smoke-user"
+          $env:HF_HUB_OFFLINE = '1'
+          $env:MODELSCOPE_OFFLINE = '1'
+          Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+          Remove-Item Env:PLAYWRIGHT_BROWSERS_PATH -ErrorAction SilentlyContinue
+          Remove-Item Env:PADDLE_PDX_CACHE_HOME -ErrorAction SilentlyContinue
+          & "$env:RUNNER_TEMP/smoke/SF6Scout/SF6Scout-selftest.exe" *> packaged-selftest.txt
+          $result = $LASTEXITCODE
+          Get-Content packaged-selftest.txt
+          if ($result -ne 0) { throw "Packaged selftest failed: $result" }
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: packaged-smoke-${{ github.run_id }}
+          path: packaged-selftest.txt
+          if-no-files-found: error
