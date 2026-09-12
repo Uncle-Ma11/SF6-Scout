@@ -26,6 +26,11 @@ live Buckler requests or CAPTCHA solving occur in PR CI. There are no self-hoste
 exposed to pull-request code. A weekly Dependabot schedule opens update PRs; it does not
 automatically merge dependencies or publish releases.
 
+Relevant same-repository pull requests also run the release build and clean-runner ZIP
+smoke test with read-only permissions. Those preview artifacts are not attested and cannot
+be promoted: publication requires a successful default-branch `workflow_dispatch` run.
+Fork PRs receive normal regression checks but do not run the large Windows package job.
+
 ## One-time GitHub setup
 
 1. Commit/push these workflow files together with the login changes they test, then merge
