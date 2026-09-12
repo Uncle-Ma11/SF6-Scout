@@ -1999,6 +1999,240 @@ def test_login_page_signal_separates_rejection_from_human_step():
         assert login_page_signal(text) == (None, "")
 
 
+# --------------------------------------------------------------- the login wait loop
+#
+# Every test below drives the REAL BrowserSession._await_auth_cookie. The failures they
+# lock down were all one shape: the app waiting on a human who could not act — told to
+# finish a verification step in a window that was off-screen, or given a deadline shorter
+# than an emailed code takes to arrive, or having the half-filled page navigated away.
+# A stall like that is invisible in production (the dialog just spins), so it has to be
+# impossible here.
+
+
+class _LoopPage:
+    """The Capcom page the loop is watching: a URL, the nodes on screen, and when the
+    session cookie appears. ``wait_for_timeout`` advances the test clock, so a fifteen-
+    minute wait runs in microseconds and every branch is deterministic."""
+
+    class _Loc:
+        def __init__(self, text):
+            self._text = text
+
+        @property
+        def first(self):
+            return self
+
+        def is_visible(self):
+            return self._text is not None
+
+        def text_content(self, timeout=None):
+            return self._text
+
+    def __init__(self, clock, url, nodes=None, cookie_after=None):
+        self.clock, self._url = clock, url
+        self.nodes = nodes or {}
+        self.cookie_after = cookie_after
+        self.navigations = []
+
+    @property
+    def url(self):
+        return self._url
+
+    def wait_for_timeout(self, ms):
+        self.clock[0] += ms / 1000.0
+
+    def goto(self, url, **kw):
+        self.navigations.append(url)
+        self._url = url
+
+    def locator(self, sel):
+        return self._Loc(self.nodes.get(sel))
+
+    def evaluate(self, *a, **kw):
+        return None
+
+
+def _login_loop(monkeypatch, page, clock, *, hwnds=(), findable=True):
+    """A BrowserSession wired to ``page``, with winctl and the clock faked out.
+
+    ``hwnds`` is what the startup park captured (empty = it lost the title race);
+    ``findable`` is whether re-finding the window on demand works. Returns the session
+    and a list that records every window action taken.
+    """
+    import types as _types
+
+    from sf6_scout import session as _S
+
+    events: list[str] = []
+    monkeypatch.setattr(_S.winctl, "find_windows", lambda *a, **k: [7] if findable else [])
+    monkeypatch.setattr(_S.winctl, "reveal_window",
+                        lambda h, *a, **k: (events.append("reveal"), True)[1])
+    monkeypatch.setattr(_S.winctl, "hide_window",
+                        lambda h, *a, **k: (events.append("hide"), True)[1])
+    monkeypatch.setattr(_S, "time", _types.SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda *_: None))
+
+    start = clock[0]
+
+    class _Ctx:
+        def cookies(self):
+            after = page.cookie_after
+            return ([{"name": "buckler_id", "value": "x"}]
+                    if after is not None and clock[0] - start >= after else [])
+
+    s = _S.BrowserSession.__new__(_S.BrowserSession)
+    s._page, s._context, s._hidden_hwnds = page, _Ctx(), list(hwnds)
+    s.headless = False
+    s.settings = _types.SimpleNamespace(resolved_browser_profile_dir="p", hide_browser=True)
+    return s, events
+
+
+def _armed():
+    """The parameters the credential path passes: errors armed late, window parked."""
+    from sf6_scout.session import BrowserSession
+
+    return dict(detect_errors_after_s=BrowserSession._ERROR_GRACE_S,
+                reveal_after_s=BrowserSession._REVEAL_AFTER_S)
+
+
+def _S_HUMAN_STEP_MAX_S():
+    from sf6_scout.session import _HUMAN_STEP_MAX_S
+
+    return _HUMAN_STEP_MAX_S
+
+
+_OTP = "input[autocomplete='one-time-code']"
+_LOGIN_URL = "https://cid.capcom.com/ja/login/"
+
+
+def test_reveal_refinds_the_window_the_startup_park_missed(monkeypatch):
+    """The park captures the window handle once, off a 2s race between document.title
+    and the native title. Losing that race used to be permanent: reveal walked the empty
+    list, did nothing, and said nothing — while the window sat at --window-position
+    -32000,-32000. Users were told to finish a CAPTCHA in a window that could not exist,
+    and waited out the whole timeout."""
+    clock = [1000.0]
+    page = _LoopPage(clock, _LOGIN_URL, {_OTP: ""}, cookie_after=200)
+    s, events = _login_loop(monkeypatch, page, clock, hwnds=(), findable=True)
+
+    res = s._await_auth_cookie(180.0, **_armed())
+    assert res.ok and "reveal" in events            # re-found, not abandoned
+    assert s._hidden_hwnds == [7]                   # ...and remembered, so the re-hide works
+
+
+def test_login_never_waits_on_a_window_it_cannot_show(monkeypatch):
+    """The invariant, swept over every way the window can go missing: the loop must never
+    sit out its timeout while a verification step is up and nothing was revealed. Either
+    the window comes on screen, or the attempt fails immediately saying so. Silence is
+    the one outcome that is never allowed."""
+    for hwnds in ((), (42,)):
+        for findable in (True, False):
+            clock = [1000.0]
+            page = _LoopPage(clock, _LOGIN_URL, {_OTP: ""}, cookie_after=None)
+            s, events = _login_loop(monkeypatch, page, clock,
+                                    hwnds=hwnds, findable=findable)
+            res = s._await_auth_cookie(180.0, **_armed())
+            shown = "reveal" in events
+            assert not res.ok
+            if shown:
+                # It was shown; nobody finished it, so the hard cap ends the attempt.
+                assert "timed out" in res.message
+            else:
+                # It could not be shown: say so at once, and name the way out.
+                assert "could not be brought on screen" in res.message
+                assert "SF6_HIDE_BROWSER" in res.message
+                assert clock[0] - 1000.0 < 30.0, "failed fast, not after a silent wait"
+
+
+def test_a_human_step_does_not_spend_the_login_budget(monkeypatch):
+    """180s was the budget for the whole sign-in, and the human's reading of their email
+    was charged to it. An emailed code that landed at 200s therefore failed a login that
+    was otherwise fine — and the finally re-parked the window mid-typing, then the gate
+    blamed the password. The clock runs for us, not for the user."""
+    clock = [1000.0]
+    page = _LoopPage(clock, _LOGIN_URL, {"input[name*='otp']": ""}, cookie_after=200)
+    s, _ = _login_loop(monkeypatch, page, clock, hwnds=(42,))
+
+    res = s._await_auth_cookie(180.0, **_armed())
+    assert res.ok, "a code entered past the automated budget is still a valid sign-in"
+    assert clock[0] - 1000.0 >= 200.0
+
+    # The roll-forward is bounded: a step nobody ever finishes still ends.
+    clock = [1000.0]
+    page = _LoopPage(clock, _LOGIN_URL, {"input[name*='otp']": ""}, cookie_after=None)
+    s, _ = _login_loop(monkeypatch, page, clock, hwnds=(42,))
+    res = s._await_auth_cookie(180.0, **_armed())
+    assert not res.ok and "timed out" in res.message
+    assert clock[0] - 1000.0 <= _S_HUMAN_STEP_MAX_S() + 5
+
+
+def test_a_human_step_is_never_navigated_away(monkeypatch):
+    """The finalize hop fires on any URL that doesn't look like the login flow — and
+    /mypage reads as signed-in, so a verification page served under it had the user's
+    half-entered code replaced by Buckler's home every two seconds, four times, then
+    failed. Whatever Capcom's URLs do next, a visible code field means don't navigate."""
+    clock = [1000.0]
+    page = _LoopPage(clock, "https://cid.capcom.com/ja/mypage/auth/device",
+                     {_OTP: ""}, cookie_after=200)
+    s, _ = _login_loop(monkeypatch, page, clock, hwnds=(42,))
+
+    res = s._await_auth_cookie(180.0, **_armed())
+    assert res.ok
+    assert page.navigations == [], "the page the user is typing into was navigated away"
+
+
+def test_a_visible_code_field_outranks_an_unrecognised_message(monkeypatch):
+    """_login_page_signal returned on the first error node it could classify and only
+    looked at the widgets afterwards. So a 2FA page whose wording isn't in the hint list
+    ("Please enter the 6-digit code") was called bad credentials eight seconds in, with
+    the code box on screen. A real rejection must still be reported, though — that
+    message is the actionable half of a failed sign-in."""
+    clock = [1000.0]
+    page = _LoopPage(clock, _LOGIN_URL,
+                     {"[role='alert']": "Please enter the 6-digit code we sent you.",
+                      _OTP: ""}, cookie_after=60)
+    s, _ = _login_loop(monkeypatch, page, clock, hwnds=(42,))
+    assert s._await_auth_cookie(180.0, **_armed()).ok
+
+    # ...and with no human step on screen, a rejection is still a rejection.
+    clock = [1000.0]
+    page = _LoopPage(clock, _LOGIN_URL,
+                     {"[role='alert']": "The email or password is incorrect."})
+    s, _ = _login_loop(monkeypatch, page, clock, hwnds=(42,))
+    res = s._await_auth_cookie(180.0, **_armed())
+    assert not res.ok and "email or password is incorrect" in res.message
+    assert clock[0] - 1000.0 < 30.0, "a wrong password must fail fast, not time out"
+
+
+def test_an_ordinary_sign_in_still_never_shows_a_window(monkeypatch):
+    """The whole point of hidden-browser mode: none of the above may cost a normal
+    sign-in its silence."""
+    clock = [1000.0]
+    page = _LoopPage(clock, _LOGIN_URL, {}, cookie_after=6)
+    s, events = _login_loop(monkeypatch, page, clock, hwnds=(42,))
+
+    res = s._await_auth_cookie(180.0, **_armed())
+    assert res.ok and events == [], "an uneventful login must not flash a browser window"
+
+
+def test_login_job_timeouts_outlast_the_wait_they_submit(monkeypatch):
+    """The job queue gives up on the browser thread independently of the loop's own
+    deadline. If it gave up first the gate would report a failure while the sign-in was
+    still running — and leave the thread busy, so the retry hits "browser is busy". Any
+    change to the human-step grace has to keep this true."""
+    from sf6_scout import session as S
+
+    submitted = []
+
+    s = S.BrowserSession.__new__(S.BrowserSession)
+    monkeypatch.setattr(S.BrowserSession, "_submit",
+                        lambda self, fn, timeout=90.0: submitted.append(timeout))
+
+    s.login_with_credentials("a@b.c", "pw")
+    s.login_interactive()
+    assert submitted and all(t > S._HUMAN_STEP_MAX_S for t in submitted)
+
+
 class _FakeLoginSession:
     """Stands in for BrowserSession in the login gate (no Playwright, no network)."""
 
@@ -2155,6 +2389,9 @@ def test_winctl_graceful_on_bad_input():
     # hwnd 0 / stale hwnd: refused politely on and off Windows.
     assert winctl.hide_window(0) is False
     assert winctl.reveal_window(0) is False
+    # The reveal invariant `sf6-scout doctor` asserts: no window is never "usable".
+    assert winctl.window_state(0) is None
+    assert winctl.is_usable(0) is False
 
 
 # --------------------------------------------------------------------------- poller
