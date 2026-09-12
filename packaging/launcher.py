@@ -132,10 +132,19 @@ def self_test() -> int:
 
     @check("bundled Chromium")
     def _chromium() -> str:
+        from playwright.sync_api import sync_playwright
+
         base = Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH", ""))
         exes = list(base.glob("chromium-*/chrome-win*/chrome.exe")) if base else []
         if not exes:
             raise FileNotFoundError(f"no chrome.exe under {base or '(unset)'}")
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.route('**/*', lambda route: route.abort())
+            page.set_content('<title>SF6Scout packaged browser check</title>')
+            assert page.title() == 'SF6Scout packaged browser check'
+            browser.close()
         return str(exes[0].relative_to(base))
 
     @check("playwright-stealth assets")
@@ -152,9 +161,17 @@ def self_test() -> int:
 
     @check("OCR engine (paddle)")
     def _ocr() -> str:
+        import cv2
+        import numpy as np
+
         from sf6_scout.ocr import engine_for
 
-        engine_for("paddle", "en")
+        image = np.full((100, 500, 3), 255, dtype=np.uint8)
+        cv2.putText(image, '12345', (20, 70), cv2.FONT_HERSHEY_SIMPLEX, 2, (0, 0, 0), 3)
+        for language in ('ch', 'en'):
+            result = engine_for('paddle', language).recognize(image)
+            if not any('12345' in str(part[0]).replace(' ', '') for part in result):
+                raise RuntimeError(f'{language} OCR failed known-digit inference: {result}')
         return f"loaded from {os.environ.get('PADDLE_PDX_CACHE_HOME', '(default)')}"
 
     ok = all(passed for passed, _, _ in results)

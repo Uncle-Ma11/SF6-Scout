@@ -35,6 +35,15 @@ _SW_SHOWMINNOACTIVE = 7
 _SW_RESTORE = 9
 _SWP_NOSIZE = 0x0001
 _SWP_NOZORDER = 0x0004
+# Virtual-screen metrics: the bounding box of every monitor, which is what "on screen"
+# has to mean on a multi-monitor desk.
+_SM_XVIRTUALSCREEN, _SM_YVIRTUALSCREEN = 76, 77
+_SM_CXVIRTUALSCREEN, _SM_CYVIRTUALSCREEN = 78, 79
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
 
 if IS_WINDOWS:
     _u = ctypes.windll.user32  # type: ignore[attr-defined]
@@ -57,6 +66,9 @@ if IS_WINDOWS:
         ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
     ]
+    _u.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_RECT)]
+    _u.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    _u.IsIconic.argtypes = [ctypes.c_void_p]
 
 
 def find_windows(title_substr: str, class_name: str = CHROMIUM_WINDOW_CLASS) -> list[int]:
@@ -101,6 +113,44 @@ def hide_window(hwnd: int) -> bool:
     except OSError as e:  # pragma: no cover - defensive
         log.warning("hide_window(%s) failed (%s)", hwnd, e)
         return False
+
+
+def window_state(hwnd: int) -> dict | None:
+    """Where a window actually is: rect, visible, minimized, and whether it is on a monitor.
+
+    Nothing else in the app needs this — ``sf6-scout doctor`` does. A test can fake every
+    function in this module, but only Windows can answer the question that actually
+    stranded users: is the window we just told someone to type into on a screen? ``None``
+    when there is no such window (or we are not on Windows).
+    """
+    if not IS_WINDOWS or not hwnd or not _u.IsWindow(hwnd):
+        return None
+    rect = _RECT()
+    try:
+        if not _u.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None
+        vx = _u.GetSystemMetrics(_SM_XVIRTUALSCREEN)
+        vy = _u.GetSystemMetrics(_SM_YVIRTUALSCREEN)
+        vw = _u.GetSystemMetrics(_SM_CXVIRTUALSCREEN)
+        vh = _u.GetSystemMetrics(_SM_CYVIRTUALSCREEN)
+        return {
+            "rect": (rect.left, rect.top, rect.right, rect.bottom),
+            "visible": bool(_u.IsWindowVisible(hwnd)),
+            "minimized": bool(_u.IsIconic(hwnd)),
+            # Any overlap with the desktop bounding box. A window parked at -32000,-32000
+            # overlaps nothing, which is exactly the state that made a CAPTCHA unsolvable.
+            "on_screen": bool(rect.left < vx + vw and rect.right > vx
+                              and rect.top < vy + vh and rect.bottom > vy),
+        }
+    except OSError as e:  # pragma: no cover - defensive
+        log.warning("window_state(%s) failed (%s)", hwnd, e)
+        return None
+
+
+def is_usable(hwnd: int) -> bool:
+    """Could the user see and type into this window right now? The reveal invariant."""
+    st = window_state(hwnd)
+    return bool(st and st["visible"] and not st["minimized"] and st["on_screen"])
 
 
 def reveal_window(hwnd: int, x: int = 80, y: int = 80) -> bool:

@@ -6,6 +6,7 @@ Subcommands:
   run        launch the live scout (Capcom ID sign-in, then overlay + control window)
   gui        launch the GUI only, offline (no browser/auth) — for layout & settings
   ocr-test   run the OCR pipeline on a still image (the M1 feasibility tool)
+  doctor     check that a login verification step could actually reach you
   purge      delete the local cache / session
 
 Each subcommand imports only what it needs, so e.g. `auth` doesn't require an OCR
@@ -62,6 +63,45 @@ def cmd_auth(args: argparse.Namespace, s: Settings) -> int:
         return 0
     finally:
         session.stop()
+
+
+# --------------------------------------------------------------------------- doctor
+def cmd_doctor(args: argparse.Namespace, s: Settings) -> int:
+    """Check the one thing unit tests structurally cannot: that a verification step
+    could actually reach this user.
+
+    Capcom asks for a CAPTCHA or an emailed code whenever it feels like it, and the app's
+    entire answer is "here is the browser window, finish it there". If that window can't
+    make it onto a monitor on this PC, the sign-in stalls with nothing to see. This runs
+    the real reveal against the real window and says whether it landed — no Capcom
+    account, no network, nothing typed.
+    """
+    from .session import BrowserSession
+
+    # Built exactly the way `run` builds it — settings-driven, no headless override. A
+    # doctor that quietly forced a headed browser would pass on a machine where the app
+    # itself launches headless and can show nobody anything.
+    session = BrowserSession(s, _make_ratelimiter(s))
+    session.start()
+    try:
+        rows = session.selftest_window()
+    finally:
+        session.stop()
+
+    for name, ok, detail in rows:
+        print(f"  [{'PASS' if ok else 'FAIL'}] {name}")
+        if detail and not ok:
+            print(f"         {detail}")
+    if not rows or not all(ok for _, ok, _ in rows):
+        sys.stdout.flush()  # so the checks above and this verdict stay in order
+        print("\nA verification step (CAPTCHA / emailed code) would NOT be visible on "
+              "this machine.\nFix the FAILED check above — in .env that is usually "
+              "SF6_HEADLESS=false (a headless\nbrowser can show nobody anything) or "
+              "SF6_HIDE_BROWSER=false (sign in with an\nordinary window).",
+              file=sys.stderr)
+        return 1
+    print("\nOK — a CAPTCHA or verification code would appear in a window you can use.")
+    return 0
 
 
 # --------------------------------------------------------------------------- calibrate
@@ -308,6 +348,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("run", help="launch the live scout (Capcom ID sign-in, then the "
                                "overlay + control window)")
     sub.add_parser("gui", help="launch the GUI only, offline (no browser/auth) — layout & settings test")
+    sub.add_parser("doctor", help="check that a login verification step (CAPTCHA / "
+                                  "emailed code) could actually be shown on this PC")
 
     po = sub.add_parser("ocr-test", help="run OCR on a still image (M1 feasibility tool)")
     po.add_argument("image", help="path to a loading-screen capture (PNG/JPG)")
@@ -328,6 +370,7 @@ _DISPATCH = {
     "calibrate": cmd_calibrate,
     "run": cmd_run,
     "gui": cmd_gui,
+    "doctor": cmd_doctor,
     "ocr-test": cmd_ocr_test,
     "purge": cmd_purge,
 }

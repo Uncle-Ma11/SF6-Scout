@@ -1,0 +1,6 @@
+# Additional CI tools; compile together with pyproject.toml --extra dev.
+pytest-cov>=6
+pip-audit>=2.9
+build>=1.2
+hatchling>=1.27
+

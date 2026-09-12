@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+  merge_group:
+  schedule:
+    - cron: '30 9 * * 1'
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    name: Windows Python ${{ matrix.python }}
+    runs-on: windows-2022
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.13']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements/ci.txt
+      - name: Install locked test environment
+        run: |
+          python -m pip install --require-hashes -r requirements/ci.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --no-deps --no-build-isolation .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+      - name: Install matching Chromium
+        run: python -m playwright install chromium
+      - name: Core, GUI logic and browser contract regression
+        run: python tools/verify_release.py --ci --browser --coverage
+      - name: Build wheel and verify packaged presets
+        run: |
+          python -m build --wheel --no-isolation --outdir data/wheel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $wheel = Get-ChildItem data/wheel/*.whl | Select-Object -First 1
+          python -m pip install --force-reinstall --no-deps $wheel.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -c "from sf6_scout.capture import resolve_regions; from sf6_scout.config import Settings; assert resolve_regions(Settings(_env_file=None),1920,1080)[0] is not None"
+      - name: Retain test evidence, including failures
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: regression-${{ matrix.python }}-${{ github.run_attempt }}
+          path: |
+            data/validation/**/summary.json
+            data/validation/**/tests.xml
+            data/validation/**/pytest.txt
+            data/validation/**/dependencies.txt
+            data/validation/**/coverage.xml
+          retention-days: 30
+          if-no-files-found: error
+
+  quality:
+    name: Workflow and dependency checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+      - run: python -m pip install --require-hashes -r requirements/ci.txt
+      - name: Critical Python errors
+        run: python -m ruff check --select E9,F63,F7,F82 src tests tools packaging
+      - name: Dependency lock inputs are current
+        run: python tools/lock_dependencies.py --check
+      - name: Validate GitHub workflow syntax and expressions
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -color
+      - name: Audit CI and shipped dependency locks
+        run: |
+          mkdir -p data/security
+          python -m pip_audit --no-deps --disable-pip --require-hashes -r requirements/ci.txt --format json --output data/security/ci.json
+          python -m pip_audit --no-deps --disable-pip --require-hashes -r requirements/release.txt --format json --output data/security/release.json
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dependency-audit-${{ github.run_attempt }}
+          path: data/security/*.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  gate:
+    name: CI gate
+    if: always()
+    needs: [regression, quality]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require every job to pass
+        env:
+          REGRESSION: ${{ needs.regression.result }}
+          QUALITY: ${{ needs.quality.result }}
+        run: test "$REGRESSION" = success && test "$QUALITY" = success

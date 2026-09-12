@@ -77,18 +77,44 @@ _SOFT_ERROR_HINTS = (
     "captcha", "recaptcha", "robot",
     "verification code", "authentication code", "one-time", "security code",
     "two-step", "two-factor",
-    "認証コード", "確認コード", "2段階",
+    # Phrasings that name a code without ever using the word "verification" - the gap
+    # that got a 2FA page failed as bad credentials. Kept to phrases: a bare "code" or
+    # "認証" would swallow real rejections like "authentication failed".
+    "otp", "sms", "6-digit", "six-digit", "one time",
+    "code we sent", "code sent to", "enter the code",
+    "認証コード", "確認コード", "確認番号", "2段階",
+    "ワンタイムパスワード", "認証アプリ", "sms認証",
 )
 # Widgets that only a human can clear. Their presence is what reveals the parked window
 # mid-login, so the user never sees a browser during an ordinary automated sign-in.
 _HUMAN_STEP_SELECTORS = (
     "iframe[src*='recaptcha']",
     "iframe[src*='hcaptcha']",
+    "iframe[src*='turnstile']",
+    "iframe[src*='challenges.cloudflare.com']",
     ".g-recaptcha",
     "[class*='captcha']",
     "input[autocomplete='one-time-code']",
     "input[name*='otp']",
+    "input[id*='otp']",
+    "input[name*='verification']",
 )
+
+# A human step is not our latency budget. Once one of the widgets above is on screen the
+# wait rolls forward this far from the last time we saw it: an emailed code routinely
+# takes longer to arrive than a whole automated sign-in was allowed, and counting that
+# against the user re-hid the window mid-typing and then blamed their password.
+_HUMAN_STEP_GRACE_S = 180.0
+# ...but not forever. The absolute ceiling on one login attempt, human step or not; the
+# job-queue timeouts in login_with_credentials / login_interactive are sized from it, so
+# the UI never gives up while the browser thread is still working.
+_HUMAN_STEP_MAX_S = 900.0
+# Said when a verification step is waiting in a window we cannot put on screen. Failing
+# fast beats the old silence - waiting on a human who cannot see the page is the one
+# thing the login loop must never do - and this names the setting that fixes it.
+_CANNOT_REVEAL_MSG = ("Capcom is asking for a verification step, but the browser window "
+                      "could not be brought on screen. Set SF6_HIDE_BROWSER=false and "
+                      "sign in again to finish it in a normal window.")
 
 _HIDDEN_WINDOW_ARGS = [
     # Born far off-screen so there is no on-screen flash before winctl parks it
@@ -253,6 +279,24 @@ class BrowserSession:
             log.warning("playwright-stealth not applied (%s)", e)
 
     # ---- window hiding (browser thread; Windows-only, best-effort) --------
+    def _find_own_windows(self) -> list[int]:
+        """Our native browser window(s), located by the sentinel stamped into the title.
+
+        Re-stamped on every call: Capcom's pages overwrite ``document.title``, and that
+        title is the only thing separating our Chromium from the user's own Chrome —
+        matching on the window class alone would park or reveal *their* browser.
+        """
+        try:
+            self._page.evaluate(f"document.title = {_WINDOW_TITLE_SENTINEL!r}")
+        except Exception:  # noqa: BLE001 - navigating/detached page; try the find anyway
+            pass
+        for _ in range(10):  # the native title updates a beat after evaluate
+            hwnds = winctl.find_windows(_WINDOW_TITLE_SENTINEL)
+            if hwnds:
+                return hwnds
+            time.sleep(0.2)
+        return []
+
     def _hide_browser_window(self) -> None:
         """Park the headed window out of the user's sight (see winctl).
 
@@ -263,29 +307,111 @@ class BrowserSession:
         if self.headless or not self.settings.hide_browser or not winctl.IS_WINDOWS:
             return
         try:
-            self._page.evaluate(f"document.title = {_WINDOW_TITLE_SENTINEL!r}")
-            hwnds: list[int] = []
-            for _ in range(10):  # the native title updates a beat after evaluate
-                hwnds = winctl.find_windows(_WINDOW_TITLE_SENTINEL)
-                if hwnds:
-                    break
-                time.sleep(0.2)
-            self._hidden_hwnds = [h for h in hwnds if winctl.hide_window(h)]
+            self._hidden_hwnds = [h for h in self._find_own_windows()
+                                  if winctl.hide_window(h)]
             if self._hidden_hwnds:
                 log.info("browser window hidden (off-screen, no taskbar entry)")
             else:
-                log.warning("could not find the browser window to hide — it may be visible")
+                # NOT "it may be visible": --window-position already parked it at
+                # -32000,-32000, so a miss here means off-screen and unreachable until a
+                # reveal re-finds it. Saying otherwise sent debugging the wrong way.
+                log.warning("could not find the browser window to park — it is off-screen; "
+                            "a human step will have to re-find it")
         except Exception as e:  # noqa: BLE001 - cosmetic feature, never fatal
             log.warning("browser window hiding failed (%s)", e)
 
-    def _reveal_browser_window(self) -> None:
-        """Bring the parked window on-screen for a human step (login / CAPTCHA / 2FA)."""
-        if any(winctl.reveal_window(h) for h in self._hidden_hwnds):
+    def _reveal_browser_window(self) -> bool:
+        """Bring the parked window on-screen for a human step. True if one is now showing.
+
+        The startup capture in :meth:`_hide_browser_window` is a race — the native title
+        lags the ``document.title`` write — and losing it used to be permanent: this
+        walked ``_hidden_hwnds``, found it empty, and silently did nothing while the
+        window sat at ``--window-position=-32000,-32000``. The user was told to finish a
+        CAPTCHA in a window that could not be shown, and waited out the entire timeout.
+        So the window is re-found here whenever the startup list is empty, and the caller
+        is told whether a reveal actually happened.
+        """
+        if self.headless:
+            return False  # there is no window at all
+        if not self.settings.hide_browser:
+            return True   # never parked: on screen where Chromium put it
+        hwnds = self._hidden_hwnds or self._find_own_windows()
+        if any(winctl.reveal_window(h) for h in hwnds):
+            self._hidden_hwnds = hwnds  # so the matching re-hide can find them again
             log.info("browser window revealed for login")
+            return True
+        log.warning("could not bring the browser window on screen (%d candidate(s))",
+                    len(hwnds))
+        return False
 
     def _rehide_browser_window(self) -> None:
         if any(winctl.hide_window(h) for h in self._hidden_hwnds):
             log.info("browser window re-hidden")
+
+    def _rehide_if_idle(self) -> None:
+        """Re-park the window unless the user is still working in it.
+
+        Re-hiding unconditionally is what used to yank a half-typed verification code
+        off screen the moment the login gave up. Leaving it visible costs nothing and
+        may cost the user nothing either: finishing the step afterwards still writes the
+        cookie into the persistent profile, so the next attempt simply finds a session.
+        """
+        if self._human_step_visible():
+            log.info("leaving the browser window up — a verification step is still open")
+            return
+        self._rehide_browser_window()
+
+    def _human_step_visible(self) -> bool:
+        """Is a widget only the user can clear (CAPTCHA / one-time code) on screen now?"""
+        return any(self._visible(s) for s in _HUMAN_STEP_SELECTORS)
+
+    # ---- self-test (the half only a real machine can answer) --------------
+    def selftest_window(self) -> list[tuple[str, bool, str]]:
+        """Prove, on this PC, that a human step can be put in front of the user.
+
+        The login stalls this guards were never logic the unit tests could see: the
+        window a CAPTCHA is supposed to appear in simply never reached a monitor. Whether
+        it does depends on this machine — its Windows build, its display layout, whatever
+        else stamps window titles — so it has to be checked here, for real, and it is
+        checked in the worst case: the saved handle deliberately thrown away, exactly as
+        a lost startup race leaves it. Returns ``(name, ok, detail)`` rows.
+        """
+        return self._submit(self._window_selftest, timeout=120.0)
+
+    def _window_selftest(self) -> list[tuple[str, bool, str]]:  # browser thread
+        rows: list[tuple[str, bool, str]] = []
+
+        def check(name: str, ok: object, detail: object = "") -> bool:
+            rows.append((name, bool(ok), str(detail)))
+            return bool(ok)
+
+        if self.headless:
+            check("headed browser (headless can never show a human step)", False,
+                  "SF6_HEADLESS=true — and Buckler's WAF blocks headless anyway")
+            return rows
+        hwnds = self._find_own_windows()
+        if not check("browser window found by its title sentinel", hwnds,
+                     f"{len(hwnds)} window(s)"):
+            return rows
+        hwnd = hwnds[0]
+        parked = bool(self.settings.hide_browser)
+        if parked:
+            # Reproduce the exact state the bug left users in, then ask reveal to recover
+            # from it: no saved handle, window off-screen at --window-position.
+            self._hidden_hwnds = []
+            for h in hwnds:
+                winctl.hide_window(h)
+            check("parked out of sight", not winctl.is_usable(hwnd),
+                  winctl.window_state(hwnd))
+        check("reveal reports success with no saved handle",
+              self._reveal_browser_window())
+        check("THE REVEALED WINDOW IS ON SCREEN AND USABLE", winctl.is_usable(hwnd),
+              winctl.window_state(hwnd))
+        if parked:
+            self._rehide_browser_window()
+            check("re-parked afterwards", not winctl.is_usable(hwnd),
+                  winctl.window_state(hwnd))
+        return rows
 
     # ---- job submission ---------------------------------------------------
     def _submit(self, fn: Callable[[], Any], timeout: float = 90.0) -> Any:
@@ -522,13 +648,16 @@ class BrowserSession:
         first — the gate can validate what the user just typed before deciding whether
         to store it.
         """
+        # Sized from the hard ceiling, not from wait_s: a human step rolls the internal
+        # deadline forward, and a UI that gave up first would report a failure while the
+        # browser thread was still signing in — and leave the thread busy for the retry.
         return self._submit(lambda: self._credential_login(email, password, wait_s),
-                            timeout=wait_s + 60)
+                            timeout=_HUMAN_STEP_MAX_S + 60)
 
     def login_interactive(self, timeout_s: float = 300.0) -> LoginResult:
         """Open Capcom's own login page and wait for the user to finish it by hand."""
         return self._submit(lambda: self._interactive_login(timeout_s),
-                            timeout=timeout_s + 30)
+                            timeout=_HUMAN_STEP_MAX_S + 60)
 
     def ensure_authed(self, interactive: bool = False, login_timeout_s: float = 300.0) -> bool:
         """Reuse the persistent session if valid; else log in.
@@ -761,10 +890,21 @@ class BrowserSession:
     def _login_page_signal(self) -> tuple[str | None, str]:
         """Read the login page: ``("reject", why)``, ``("human", "")`` or ``(None, "")``.
 
+        A visible human-step widget wins outright, and a "human" verdict from any error
+        node beats a "reject" from any other. The old loop returned on the *first*
+        rejection it could classify and only consulted the widgets afterwards, so a 2FA
+        page whose prompt is not in ``_SOFT_ERROR_HINTS`` ("Please enter the 6-digit
+        code") was failed as bad credentials eight seconds in, with the code field right
+        there on screen. Erring toward "human" is the safe direction: its cost is waiting
+        out a grace period before an honest timeout, where a wrong "reject" tells someone
+        their password is wrong in the middle of a verification step.
+
         Best-effort throughout — every failure mode here (missing element, detached node,
         selector hiccup) just means "nothing to report, keep waiting".
         """
-        human = False
+        if self._human_step_visible():
+            return "human", ""
+        rejection = ""
         for selector in _LOGIN_ERROR_SELECTORS:
             if not self._visible(selector):
                 continue
@@ -773,12 +913,11 @@ class BrowserSession:
             except Exception:  # noqa: BLE001
                 continue
             kind, message = login_page_signal(text)
-            if kind == "reject":
-                return kind, message
-            human = human or kind == "human"
-        if human or any(self._visible(s) for s in _HUMAN_STEP_SELECTORS):
-            return "human", ""
-        return None, ""
+            if kind == "human":
+                return "human", ""
+            if kind == "reject" and not rejection:
+                rejection = message
+        return ("reject", rejection) if rejection else (None, "")
 
     def _await_auth_cookie(
         self,
@@ -802,17 +941,37 @@ class BrowserSession:
         as soon as the page wants something only the user can give, and unconditionally
         after that many seconds as a backstop, so an undetected human step can never
         strand the login behind an invisible window.
+
+        ``timeout_s`` is the budget for *us*, not for the user. While a human step is on
+        screen the deadline rolls forward (``_HUMAN_STEP_GRACE_S`` from the last sighting,
+        capped at ``_HUMAN_STEP_MAX_S`` overall) and the finalize hop is held off, because
+        that hop navigates the page and used to wipe a half-entered code whenever the
+        verification URL didn't look like a login URL. A step we cannot *show* fails
+        immediately instead: waiting on a human who cannot see the page is the one thing
+        this loop must never do.
         """
         start = time.monotonic()
         deadline = start + timeout_s
+        hard_deadline = start + _HUMAN_STEP_MAX_S
         revealed = reveal_after_s is None  # None => caller already revealed it
         finalizes = 0
-        while time.monotonic() < deadline:
+        while time.monotonic() < min(deadline, hard_deadline):
             self._page.wait_for_timeout(2000)
             if self._has_auth_cookie():
                 log.info("login detected — session persisted to %s",
                          self.settings.resolved_browser_profile_dir)
                 return LoginResult(True, "signed in")
+            elapsed = time.monotonic() - start
+            # A widget only the user can clear outranks everything below: don't navigate
+            # it away, don't let the clock run out under someone reading their email.
+            if self._human_step_visible():
+                deadline = max(deadline, time.monotonic() + _HUMAN_STEP_GRACE_S)
+                if not revealed:
+                    log.info("login needs you (verification step) — showing the window")
+                    if not self._reveal_browser_window():
+                        return LoginResult(False, _CANNOT_REVEAL_MSG)
+                    revealed = True
+                continue
             if not self._is_login_url(self._page.url):
                 finalizes += 1
                 try:
@@ -831,7 +990,6 @@ class BrowserSession:
                 continue
             # Still on Capcom's login flow: read the page only if an answer would change
             # what we do next (fail it, or bring the window into view).
-            elapsed = time.monotonic() - start
             errors_armed = (detect_errors_after_s is not None
                             and elapsed >= detect_errors_after_s)
             kind, message = (self._login_page_signal() if errors_armed or not revealed
@@ -839,16 +997,24 @@ class BrowserSession:
             if kind == "reject" and errors_armed:
                 log.warning("Capcom login rejected: %s", message)
                 return LoginResult(False, f"Capcom says: {message}")
+            if kind == "human":  # named in text but no widget matched — same grace
+                deadline = max(deadline, time.monotonic() + _HUMAN_STEP_GRACE_S)
             if not revealed and (kind == "human" or elapsed >= reveal_after_s):
                 log.info("login needs you%s — showing the browser window",
                          " (verification step)" if kind == "human" else "")
-                self._reveal_browser_window()
+                if not self._reveal_browser_window():
+                    return LoginResult(False, _CANNOT_REVEAL_MSG)
                 revealed = True
         return LoginResult(False, "timed out waiting for the login to complete")
 
     def _interactive_login(self, timeout_s: float) -> LoginResult:
         log.info("opening login page — complete the Capcom ID login in the browser window…")
-        self._reveal_browser_window()
+        if not self._reveal_browser_window():
+            # This path IS the escape hatch, and it is nothing but a visible window: with
+            # no window to show there is no point waiting minutes for a sign-in nobody
+            # can perform.
+            log.error("interactive login impossible: no browser window could be shown")
+            return LoginResult(False, _CANNOT_REVEAL_MSG)
         try:
             self._page.goto(LOGIN_START, wait_until="domcontentloaded")
             res = self._await_auth_cookie(timeout_s)
@@ -856,7 +1022,7 @@ class BrowserSession:
                 log.error("interactive login did not complete: %s", res.message)
             return res
         finally:
-            self._rehide_browser_window()
+            self._rehide_if_idle()
 
     # Seconds to let the post-submit dance settle before a visible error on the login
     # page counts as a rejection (see _await_auth_cookie).
@@ -897,7 +1063,8 @@ class BrowserSession:
                     filled = False
                     log.warning("could not auto-fill the login form (%s) — showing the "
                                 "window so you can finish it", e)
-                    self._reveal_browser_window()
+                    if not self._reveal_browser_window():
+                        return LoginResult(False, _CANNOT_REVEAL_MSG)
             # Age-gate, only if shown.
             try:
                 page.wait_for_selector("#country", timeout=4000)
@@ -916,7 +1083,7 @@ class BrowserSession:
                 reveal_after_s=self._REVEAL_AFTER_S if filled else None,
             )
         finally:
-            self._rehide_browser_window()
+            self._rehide_if_idle()
         if not res and filled and "timed out" in res.message:
             res = LoginResult(False, "the sign-in did not complete — check the email and "
                                      "password, or finish it in the browser window")
